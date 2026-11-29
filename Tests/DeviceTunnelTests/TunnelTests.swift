@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import Network
 import NIOCore
+import NIOEmbedded
 import Synchronization
 import Testing
 @testable import DeviceTunnel
@@ -11,6 +12,7 @@ import Testing
 struct TunnelFixture {
     let configuration: RemoteAccessConfiguration
     let hostStore: InMemoryKeychainStore
+    let clientStore: InMemoryKeychainStore
     let hostNode: RemoteNode
     let clientNode: RemoteNode
     let hostRecord: DeviceRecord
@@ -19,7 +21,11 @@ struct TunnelFixture {
     let apiPort: UInt16
 
     var registry: DeviceRegistry { DeviceRegistry(store: hostStore, configuration: configuration) }
-    var approvals: DeviceApprovals { DeviceApprovals(store: hostStore, configuration: configuration) }
+    /// The circle as the host's Keychain holds it.
+    var hostCircle: CircleOfTrust { CircleOfTrust(store: hostStore, configuration: configuration) }
+    /// The circle as the client's Keychain holds it; the same synchronized
+    /// items as the host's.
+    var clientCircle: CircleOfTrust { CircleOfTrust(store: clientStore, configuration: configuration) }
 
     /// Starts both endpoints. `hostPort` asks the host to listen on that
     /// port rather than an ephemeral one another test's socket might take;
@@ -52,16 +58,18 @@ struct TunnelFixture {
 
         let hostRecord = DeviceRecord(
             endpointID: hostIdentity.endpointID,
+            gateKey: hostIdentity.gateKey,
             name: "Studio",
             platform: .macOS,
             canHost: true,
             directAddresses: hostNode.address()
         )
-        let clientRecord = makeRecord(endpointID: clientIdentity.endpointID, name: "iPhone")
+        let clientRecord = makeRecord(endpointID: clientIdentity.endpointID, gateKey: clientIdentity.gateKey, name: "iPhone")
 
         return TunnelFixture(
             configuration: configuration,
             hostStore: hostStore,
+            clientStore: clientStore,
             hostNode: hostNode,
             clientNode: clientNode,
             hostRecord: hostRecord,
@@ -71,49 +79,41 @@ struct TunnelFixture {
         )
     }
 
-    /// Registers the client on the account and approves it on the host.
-    func approveClient() throws {
+    /// Publishes both devices' records, which puts them in the circle.
+    func registerClient() throws {
+        try registry.publish(hostRecord)
         try registry.publish(clientRecord)
-        try approvals.record(DeviceApproval(endpointID: clientRecord.endpointID, deviceName: "iPhone", decision: .approved))
     }
 
-    /// A host service whose approval prompt answers with `answer`.
+    /// A host service that counts the tokens it revokes in `revocations`
+    /// and accepts connections while `accepting` holds.
     func makeHostService(
-        prompts: LockedCounter = LockedCounter(),
         revocations: LockedCounter = LockedCounter(),
         accepting: LockedFlag = LockedFlag(true),
-        answer: @escaping @Sendable (DeviceRecord) async -> ApprovalDecision? = { _ in .approved }
+        connections: Locked<[RemoteHostService.ConnectedDevice]> = Locked([])
     ) -> RemoteHostService {
         let apiPort = apiPort
         return RemoteHostService(node: hostNode, environment: RemoteHostService.Environment(
-            registry: registry,
-            approvals: approvals,
+            circle: hostCircle,
             hostName: { "Studio" },
             localPort: { apiPort },
             token: { endpointID in "token-\(endpointID.prefix(8))" },
             revokeToken: { _ in revocations.increment() },
-            requestApproval: { record in
-                prompts.increment()
-                return await answer(record)
-            },
             isAcceptingConnections: { accepting.value },
-            connectionsChanged: { _ in }
+            connectionsChanged: { devices in connections.value = devices }
         ))
     }
 
-    /// Starts a host service whose approval prompt answers with `answer`.
-    func startHost(
-        prompts: LockedCounter = LockedCounter(),
-        answer: @escaping @Sendable (DeviceRecord) async -> ApprovalDecision? = { _ in .approved }
-    ) -> Task<Void, Never> {
-        let service = makeHostService(prompts: prompts, answer: answer)
+    /// Starts a host service.
+    func startHost() -> Task<Void, Never> {
+        let service = makeHostService()
         return Task { await service.run() }
     }
 
     /// Starts a client link to `host` (the fixture's host by default),
     /// recording its states.
     func startLink(recorder: StateRecorder, host: DeviceRecord? = nil) async -> RemoteHostLink {
-        let link = RemoteHostLink(node: clientNode, host: host ?? hostRecord) { state in
+        let link = RemoteHostLink(node: clientNode, host: host ?? hostRecord, circle: clientCircle) { state in
             await recorder.record(state)
         }
         await link.start()
@@ -172,7 +172,7 @@ struct SSHStreamTests {
     /// a server replies after the client's half-close.
     @Test func secondSideFinishesCleanly() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let (client, host) = try await openStream(fixture)
 
         try await client.write(Data("request".utf8))
@@ -192,7 +192,7 @@ struct SSHStreamTests {
     /// failure.
     @Test func finishingBeforeReadingThePeersEndStillReadsIt() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let (client, host) = try await openStream(fixture)
 
         try await client.write(Data("request".utf8))
@@ -216,7 +216,7 @@ struct TunnelTests {
     /// request.
     @Test func approvedDeviceReachesLocalServer() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
         let recorder = StateRecorder()
         let link = await fixture.startLink(recorder: recorder)
@@ -240,7 +240,7 @@ struct TunnelTests {
     /// port stops answering once its listener is torn down.
     @Test func reconnectReplacesTunnelAndListener() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
         let recorder = StateRecorder()
         let link = await fixture.startLink(recorder: recorder)
@@ -264,55 +264,13 @@ struct TunnelTests {
         await fixture.tearDown(link: link, host: host)
     }
 
-    /// Calling `reconnect()` while the link is waiting on the host's
-    /// approval prompt closes that connection — ending the wait — and dials
-    /// again, landing back on the same shared prompt task rather than
-    /// opening a second one.
-    @Test func reconnectWhileAwaitingApprovalDoesNotPromptAgain() async throws {
-        let fixture = try await TunnelFixture.make()
-        try fixture.registry.publish(fixture.clientRecord)
-        let prompts = LockedCounter()
-        let (answers, answer) = AsyncStream.makeStream(of: ApprovalDecision.self)
-        let host = fixture.startHost(prompts: prompts) { _ in
-            await answers.first { _ in true }
-        }
-
-        let recorder = StateRecorder()
-        let link = await fixture.startLink(recorder: recorder)
-        _ = await recorder.first { $0 == .awaitingApproval(hostName: "Studio") }
-
-        let markIndex = await recorder.states.count
-        await link.reconnect()
-
-        // A second `.awaitingApproval` recorded after the mark proves the
-        // reconnect dialed again and is waiting anew, rather than the test
-        // observing the first, already-cached occurrence.
-        let deadline = ContinuousClock.now + .seconds(10)
-        var sawSecondPrompt = false
-        while ContinuousClock.now < deadline {
-            if await recorder.states.suffix(from: markIndex).contains(.awaitingApproval(hostName: "Studio")) {
-                sawSecondPrompt = true
-                break
-            }
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(sawSecondPrompt)
-        #expect(prompts.value == 1)
-
-        answer.yield(.approved)
-        _ = await recorder.first { $0.connectedPort != nil }
-        #expect(prompts.value == 1)
-
-        await fixture.tearDown(link: link, host: host)
-    }
-
     /// A host serves one tunnel per device: when a second link from the
     /// same client identity connects, the host closes the first tunnel
     /// rather than keeping both — an older tunnel left over across sleep
     /// can't pin the host's SSE subscribers forever.
     @Test func hostReplacesADevicesOlderTunnel() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
 
         let recorderA = StateRecorder()
@@ -342,7 +300,7 @@ struct TunnelTests {
     /// MB/s; kept simple so reading the number is the point.
     @Test func tunnelThroughputProbe() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
         let recorder = StateRecorder()
         let link = await fixture.startLink(recorder: recorder)
@@ -383,7 +341,7 @@ struct TunnelTests {
     /// requests and SSE streams, each get their own stream through one tunnel.
     @Test func concurrentConnectionsShareOneTunnel() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
         let recorder = StateRecorder()
         let link = await fixture.startLink(recorder: recorder)
@@ -400,95 +358,151 @@ struct TunnelTests {
         await fixture.tearDown(link: link, host: host)
     }
 
-    /// A device's first connection waits on the host user's answer; the
-    /// approval is stored, so reconnecting doesn't ask again.
-    @Test func firstConnectionAsksOnceAndIsRemembered() async throws {
+    /// Two devices that both host connect to each other in both directions
+    /// as soon as both records are on the account, with nothing to approve
+    /// on either side.
+    @Test func registeredDevicesConnectBothWays() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.registry.publish(fixture.clientRecord)
-        let prompts = LockedCounter()
-        let host = fixture.startHost(prompts: prompts) { _ in
-            try? await Task.sleep(for: .milliseconds(200))
-            return .approved
-        }
+        try fixture.registerClient()
+        let host = fixture.startHost()
+        let reverseHostNode = try await RemoteNode.start(
+            identity: try DeviceIdentity.loadOrCreate(store: fixture.clientStore, configuration: fixture.configuration),
+            configuration: fixture.configuration,
+            acceptingDevicesIn: fixture.clientCircle.registry,
+            listenHost: "127.0.0.1"
+        )
+        var reverseRecord = fixture.clientRecord
+        reverseRecord.canHost = true
+        reverseRecord.directAddresses = reverseHostNode.address()
+        try fixture.registry.publish(reverseRecord)
+        let apiPort = fixture.apiPort
+        let reverseService = RemoteHostService(node: reverseHostNode, environment: RemoteHostService.Environment(
+            circle: fixture.clientCircle,
+            hostName: { "iPhone" },
+            localPort: { apiPort },
+            token: { _ in "reverse-token" },
+            revokeToken: { _ in },
+            isAcceptingConnections: { true },
+            connectionsChanged: { _ in }
+        ))
+        let reverseHost = Task { await reverseService.run() }
+        let reverseRecorder = StateRecorder()
+        let reverseLink = RemoteHostLink(node: fixture.hostNode, host: reverseRecord, circle: fixture.hostCircle) { await reverseRecorder.record($0) }
+        await reverseLink.start()
+
         let recorder = StateRecorder()
         let link = await fixture.startLink(recorder: recorder)
+        let port = try #require(await recorder.first { $0.connectedPort != nil }.connectedPort)
+        let reversePort = try #require(await reverseRecorder.first { $0.connectedPort != nil }.connectedPort)
+        #expect(try await echo("forward", throughPort: port) == "forward")
+        #expect(try await echo("back", throughPort: reversePort) == "back")
 
-        _ = await recorder.first { $0 == .awaitingApproval(hostName: "Studio") }
-        _ = await recorder.first { $0.connectedPort != nil }
-        #expect(prompts.value == 1)
-        #expect(try fixture.approvals.decision(for: fixture.clientRecord.endpointID) == .approved)
-
-        let reconnected = StateRecorder()
-        let secondLink = await fixture.startLink(recorder: reconnected)
-        _ = await reconnected.first { $0.connectedPort != nil }
-        #expect(prompts.value == 1)
-        #expect(await !reconnected.states.contains { if case .awaitingApproval = $0 { true } else { false } })
-
-        await secondLink.stop()
+        await reverseLink.stop()
+        await reverseHostNode.close()
+        await reverseHost.value
         await fixture.tearDown(link: link, host: host)
     }
 
-    /// A device that gives up while the host's user is still deciding
-    /// closes its connection, and its next attempt waits on the same prompt
-    /// instead of opening another.
-    @Test func stoppingWhileAwaitingApprovalKeepsOnePrompt() async throws {
+    /// A device switched off in the circle is turned away by the host,
+    /// even though its record is on the account, and gets no token.
+    @Test func switchedOffDeviceIsTurnedAway() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.registry.publish(fixture.clientRecord)
-        let prompts = LockedCounter()
-        let (answers, answer) = AsyncStream.makeStream(of: ApprovalDecision.self)
-        let host = fixture.startHost(prompts: prompts) { _ in
-            await answers.first { _ in true }
-        }
+        try fixture.registerClient()
+        try fixture.hostCircle.setIncluded(false, endpointID: fixture.clientRecord.endpointID)
+        let host = fixture.startHost()
 
-        let first = StateRecorder()
-        let firstLink = await fixture.startLink(recorder: first)
-        _ = await first.first { $0 == .awaitingApproval(hostName: "Studio") }
-        await firstLink.stop()
+        let connection = try await fixture.clientNode.connect(to: fixture.hostRecord, allowingRelay: false)
+        let control = try await connection.openStream()
+        try await FrameCodec.write(ClientHello(protocolVersion: DeviceRecord.currentProtocolVersion), to: control)
+        #expect(try await FrameCodec.read(HostReply.self, from: control) == .excluded(hostName: "Studio"))
 
-        let second = StateRecorder()
-        let secondLink = await fixture.startLink(recorder: second)
-        _ = await second.first { $0 == .awaitingApproval(hostName: "Studio") }
-        answer.yield(.approved)
-        _ = await second.first { $0.connectedPort != nil }
-        #expect(prompts.value == 1)
-
-        await secondLink.stop()
-        await fixture.tearDown(link: firstLink, host: host)
+        connection.close(reason: "done")
+        await fixture.clientNode.close()
+        await fixture.hostNode.close()
+        await host.value
+        fixture.apiServer.stop()
     }
 
-    /// A device whose record hasn't reached the host's registry is refused
-    /// as not recognized, without prompting the host's user.
-    @Test func deviceMissingFromRegistryIsNotRecognized() async throws {
+    /// A host switched off in the circle serves nobody, so turning a
+    /// device off on any device stops it in both directions.
+    @Test func switchedOffHostServesNobody() async throws {
         let fixture = try await TunnelFixture.make()
-        let prompts = LockedCounter()
-        let host = fixture.startHost(prompts: prompts)
-        let recorder = StateRecorder()
-        let link = await fixture.startLink(recorder: recorder)
+        try fixture.registerClient()
+        try fixture.clientCircle.setIncluded(false, endpointID: fixture.hostRecord.endpointID)
+        let host = fixture.startHost()
 
-        _ = await recorder.first { $0 == .notRecognized }
-        #expect(prompts.value == 0)
+        let connection = try await fixture.clientNode.connect(to: fixture.hostRecord, allowingRelay: false)
+        let control = try await connection.openStream()
+        try await FrameCodec.write(ClientHello(protocolVersion: DeviceRecord.currentProtocolVersion), to: control)
+        #expect(try await FrameCodec.read(HostReply.self, from: control) == .excluded(hostName: "Studio"))
 
-        await fixture.tearDown(link: link, host: host)
+        connection.close(reason: "done")
+        await fixture.clientNode.close()
+        await fixture.hostNode.close()
+        await host.value
+        fixture.apiServer.stop()
     }
 
-    /// Revoking a connected device closes its tunnel and revokes its token,
-    /// and its reconnection has to ask for approval again.
-    @Test func disconnectCutsOffConnectedDevice() async throws {
+    /// Switching a connected device off on any device on the account cuts
+    /// its tunnel and revokes its token once the host enforces the circle;
+    /// switching it back on lets it reconnect.
+    @Test func switchingOffAConnectedDeviceCutsItOff() async throws {
         let fixture = try await TunnelFixture.make()
         let clientID = fixture.clientRecord.endpointID
-        try fixture.approveClient()
+        try fixture.registerClient()
         let revocations = LockedCounter()
-        let service = fixture.makeHostService(revocations: revocations) { _ in .denied }
+        let service = fixture.makeHostService(revocations: revocations)
         let host = Task { await service.run() }
         let recorder = StateRecorder()
         let link = await fixture.startLink(recorder: recorder)
         _ = await recorder.first { $0.connectedPort != nil }
 
-        try fixture.approvals.remove(endpointID: clientID)
-        await service.disconnect(endpointID: clientID)
+        // Flipped on a third device; both Keychains see it.
+        try fixture.clientCircle.setIncluded(false, endpointID: clientID)
+        await service.enforceCircle()
 
         #expect(revocations.value == 1)
-        _ = await recorder.first { $0 == .denied(hostName: "Studio") }
+        _ = try await withTimeout(.seconds(10)) { await recorder.first(where: \.isExcluded) }
+
+        let markIndex = await recorder.states.count
+        try fixture.hostCircle.setIncluded(true, endpointID: clientID)
+        await link.circleChanged()
+        _ = try await withTimeout(.seconds(10)) {
+            while await !recorder.states.suffix(from: markIndex).contains(where: { $0.connectedPort != nil }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        await fixture.tearDown(link: link, host: host)
+    }
+
+    /// Removing a connected device's record from the account cuts it off
+    /// once the host enforces the circle, and its next dial isn't recognized.
+    @Test func removedDeviceIsCutOff() async throws {
+        let fixture = try await TunnelFixture.make()
+        try fixture.registerClient()
+        let service = fixture.makeHostService()
+        let host = Task { await service.run() }
+        let recorder = StateRecorder()
+        let link = await fixture.startLink(recorder: recorder)
+        _ = await recorder.first { $0.connectedPort != nil }
+
+        try fixture.hostCircle.remove(endpointID: fixture.clientRecord.endpointID)
+        await service.enforceCircle()
+
+        _ = try await withTimeout(.seconds(10)) { await recorder.first { $0 == .notRecognized } }
+        await fixture.tearDown(link: link, host: host)
+    }
+
+    /// A device whose record hasn't reached the host's registry is refused
+    /// as not recognized.
+    @Test func deviceMissingFromRegistryIsNotRecognized() async throws {
+        let fixture = try await TunnelFixture.make()
+        let host = fixture.startHost()
+        let recorder = StateRecorder()
+        let link = await fixture.startLink(recorder: recorder)
+
+        _ = await recorder.first { $0 == .notRecognized }
+
         await fixture.tearDown(link: link, host: host)
     }
 
@@ -496,7 +510,7 @@ struct TunnelTests {
     /// their tokens, and turns their reconnection away.
     @Test func turningRemoteAccessOffDisconnectsEveryone() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let revocations = LockedCounter()
         let accepting = LockedFlag(true)
         let service = fixture.makeHostService(revocations: revocations, accepting: accepting)
@@ -513,37 +527,24 @@ struct TunnelTests {
         await fixture.tearDown(link: link, host: host)
     }
 
-    /// A device the host's user refused is told so and gets no token.
-    @Test func deniedDeviceIsRefused() async throws {
-        let fixture = try await TunnelFixture.make()
-        try fixture.registry.publish(fixture.clientRecord)
-        try fixture.approvals.record(DeviceApproval(endpointID: fixture.clientRecord.endpointID, deviceName: "iPhone", decision: .denied))
-        let host = fixture.startHost()
-        let recorder = StateRecorder()
-        let link = await fixture.startLink(recorder: recorder)
-
-        _ = await recorder.first { $0 == .denied(hostName: "Studio") }
-        #expect(await !recorder.states.contains { $0.connectedPort != nil })
-
-        await fixture.tearDown(link: link, host: host)
-    }
-
-    /// A server answering at the host's address with a key other than the
-    /// one the registry lists is never trusted: the client stays
-    /// unreachable instead of sending its hello to an impostor.
+    /// A server answering at the host's address that can't prove it knows
+    /// the gate key of the host the registry lists is never trusted: the
+    /// client stays unreachable instead of sending anything to an impostor.
     @Test func hostWithTheWrongKeyIsRejected() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
-        let impostor = DeviceRecord(
-            endpointID: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.hexEncoded,
+        let impostor = try DeviceIdentity(secretKey: Curve25519.Signing.PrivateKey().rawRepresentation)
+        let impostorRecord = DeviceRecord(
+            endpointID: impostor.endpointID,
+            gateKey: impostor.gateKey,
             name: "Studio",
             platform: .macOS,
             canHost: true,
             directAddresses: fixture.hostRecord.directAddresses
         )
         let recorder = StateRecorder()
-        let link = await fixture.startLink(recorder: recorder, host: impostor)
+        let link = await fixture.startLink(recorder: recorder, host: impostorRecord)
 
         let state = await recorder.first(where: \.isUnreachable)
         #expect(state == .unreachable(reason: RemoteAccessError.hostKeyMismatch.localizedDescription))
@@ -563,7 +564,7 @@ struct HostListenerTests {
         // Outside the ephemeral range, so no other test's socket takes the
         // port while the listener is down.
         let fixture = try await TunnelFixture.make(hostPort: .random(in: 20000...40000))
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
         let recorder = StateRecorder()
         let link = await fixture.startLink(recorder: recorder)
@@ -624,12 +625,13 @@ struct HostAdmissionTests {
         fixture.apiServer.stop()
     }
 
-    /// Connections that never finish the SSH handshake — anything on the
-    /// network can open them — can't fill the host's handshake slots and
-    /// lock out a registered device: the oldest of them makes way.
+    /// Connections that never answer the access gate — anything on the
+    /// network can open them — can't lock out a registered device: they
+    /// never reach the host's handshake slots, and the gate's limiter turns
+    /// away the oldest of them to make room.
     @Test func idleConnectionsCantLockOutARegisteredDevice() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
         let port = try #require(fixture.hostNode.listeningPort)
         var idle: [TCPStream] = []
@@ -647,6 +649,42 @@ struct HostAdmissionTests {
         for connection in idle { await connection.abort() }
         await fixture.tearDown(link: link, host: host)
     }
+
+    /// The local server can tell which device a tunneled connection
+    /// carries from the connection's source port, and that a connection
+    /// some other local process made carries none.
+    @Test func localServerCanAttributeTunneledConnections() async throws {
+        let fixture = try await TunnelFixture.make()
+        try fixture.registerClient()
+        let seen = Locked<[String?]>([])
+        let serviceBox = Locked<RemoteHostService?>(nil)
+        let server = try LoopbackListener(onConnection: { connection in
+            seen.value.append(connection.remotePort.flatMap { serviceBox.value?.tunneledDevice(fromLocalPort: $0) })
+            Task { await echoUntilFinished(connection) }
+        }, onFailure: { _ in })
+        let serverPort = try await server.start()
+        let service = RemoteHostService(node: fixture.hostNode, environment: RemoteHostService.Environment(
+            circle: fixture.hostCircle,
+            hostName: { "Studio" },
+            localPort: { serverPort },
+            token: { _ in "token" },
+            revokeToken: { _ in },
+            isAcceptingConnections: { true },
+            connectionsChanged: { _ in }
+        ))
+        serviceBox.value = service
+        let host = Task { await service.run() }
+        let recorder = StateRecorder()
+        let link = await fixture.startLink(recorder: recorder)
+        let port = try #require(await recorder.first { $0.connectedPort != nil }.connectedPort)
+
+        #expect(try await echo("tunneled", throughPort: port) == "tunneled")
+        #expect(try await echo("local", throughPort: serverPort) == "local")
+
+        #expect(seen.value == [fixture.clientRecord.endpointID, nil])
+        server.stop()
+        await fixture.tearDown(link: link, host: host)
+    }
 }
 
 @Suite(.timeLimit(.minutes(1)))
@@ -657,16 +695,23 @@ struct DiscoveryTests {
         return .hostPort(host: .ipv4(.loopback), port: port)
     }
 
+    /// An advertisement for `route` as the host with `gateKey` publishes one.
+    private func advertisement(at route: NWEndpoint, gateKey: Data) -> Advertisement {
+        let salt = AccessGate.randomBytes(AccessGate.advertisementSaltLength)
+        return Advertisement(endpoint: route, salt: salt, tag: AccessGate.advertisementTag(gateKey: gateKey, salt: salt))
+    }
+
     /// A host found on the local network is dialed at the route discovery
     /// found, even when its registry record lists no address — or only
     /// stale ones — because iCloud Keychain hasn't caught up.
     @Test func discoveredRouteIsDialedWithoutRegistryAddresses() async throws {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         var stale = fixture.hostRecord
         stale.directAddresses = ["192.0.2.1:9"]
 
-        fixture.clientNode.discovered([fixture.hostRecord.endpointID: [try route(to: fixture)]])
+        let gateKey = try #require(fixture.hostRecord.gateKey)
+        fixture.clientNode.discovered([advertisement(at: try route(to: fixture), gateKey: gateKey)])
         let connection = try await fixture.clientNode.connect(to: stale, allowingRelay: false)
 
         #expect(connection.remoteEndpointID == fixture.hostRecord.endpointID)
@@ -675,17 +720,21 @@ struct DiscoveryTests {
         await fixture.hostNode.close()
     }
 
-    /// Subscribers hear which hosts gained or changed routes, so their
-    /// links can redial at once, and hear nothing when nothing changed.
+    /// Subscribers hear which known hosts gained or changed routes, so
+    /// their links can redial at once, and hear nothing when nothing
+    /// changed or the advertisement belongs to no host they know.
     @Test func newRoutesAreReported() async throws {
         let fixture = try await TunnelFixture.make()
         let reported = Mutex<[Set<String>]>([])
         fixture.clientNode.onRoutesChange { ids in reported.withLock { $0.append(ids) } }
-        let routes = [fixture.hostRecord.endpointID: [try route(to: fixture)]]
+        fixture.clientNode.remember(host: fixture.hostRecord)
+        let gateKey = try #require(fixture.hostRecord.gateKey)
+        let ours = advertisement(at: try route(to: fixture), gateKey: gateKey)
+        let stranger = advertisement(at: try route(to: fixture), gateKey: AccessGate.randomBytes(32))
 
-        fixture.clientNode.discovered(routes)
-        fixture.clientNode.discovered(routes)
-        fixture.clientNode.discovered([:])
+        fixture.clientNode.discovered([ours, stranger])
+        fixture.clientNode.discovered([ours, stranger])
+        fixture.clientNode.discovered([stranger])
 
         #expect(reported.withLock { $0 } == [[fixture.hostRecord.endpointID]])
         await fixture.clientNode.close()
@@ -696,7 +745,7 @@ struct DiscoveryTests {
     /// address in its registry record at all.
     @Test func hostFoundOverBonjourIsReached() async throws {
         let fixture = try await TunnelFixture.make(discovery: true)
-        try fixture.approveClient()
+        try fixture.registerClient()
         let host = fixture.startHost()
         var unpublished = fixture.hostRecord
         unpublished.directAddresses = []
@@ -710,24 +759,169 @@ struct DiscoveryTests {
         await fixture.tearDown(link: link, host: host)
     }
 
-    /// A browse result carries the host's endpoint ID in its TXT record;
-    /// results without a well-formed one are ignored, and so is this
-    /// device's own advertisement.
-    @Test func browseResultsAreKeyedByEndpointID() {
-        let ownID = String(repeating: "a", count: 64)
-        let hostID = String(repeating: "b", count: 64)
-        let endpoint = NWEndpoint.service(name: "Studio", type: "_example._tcp", domain: "local.", interface: nil)
+    /// An advertisement names its host only to a device that knows the
+    /// host's gate key: it carries a fresh salt and a tag, never the
+    /// endpoint ID, and two advertisements from one host share nothing.
+    /// Malformed advertisements are ignored, and so is this device's own.
+    @Test func advertisementsAreBlinded() throws {
+        let ownKey = AccessGate.randomBytes(32)
+        let hostKey = AccessGate.randomBytes(32)
+        let endpoint = NWEndpoint.service(name: "x", type: "_example._tcp", domain: "local.", interface: nil)
+        func txt(_ service: NWListener.Service) throws -> NWTXTRecord {
+            try #require(service.txtRecordObject)
+        }
+        let first = NWListener.Service.tunnel(serviceType: "_example._tcp", gateKey: hostKey)
+        let second = NWListener.Service.tunnel(serviceType: "_example._tcp", gateKey: hostKey)
 
-        let routes = ServiceBrowser.routes(
+        #expect(first.name != second.name)
+        #expect(try txt(first)[ServiceBrowser.saltKey] != txt(second)[ServiceBrowser.saltKey])
+        #expect(try txt(first)[ServiceBrowser.tagKey] != txt(second)[ServiceBrowser.tagKey])
+
+        let found = ServiceBrowser.advertisements(
             from: [
-                (endpoint, NWTXTRecord(["id": hostID])),
-                (endpoint, NWTXTRecord(["id": ownID])),
-                (endpoint, NWTXTRecord(["id": "not-a-key"])),
-                (endpoint, NWTXTRecord([:])),
+                (endpoint, try txt(first)),
+                (endpoint, try txt(NWListener.Service.tunnel(serviceType: "_example._tcp", gateKey: ownKey))),
+                (endpoint, NWTXTRecord(["s": "zz", "t": "zz"])),
+                (endpoint, NWTXTRecord(["id": String(repeating: "b", count: 64)])),
             ],
-            excluding: ownID
+            excludingGateKey: ownKey
         )
 
-        #expect(routes == [hostID: [endpoint]])
+        #expect(found.count == 1)
+        #expect(found.first?.isAdvertised(byGateKey: hostKey) == true)
+        #expect(found.first?.isAdvertised(byGateKey: AccessGate.randomBytes(32)) == false)
+    }
+}
+
+/// The exchange in front of SSH that keeps everyone off the account away
+/// from a host's SSH server.
+@Suite(.timeLimit(.minutes(1)))
+struct AccessGateTests {
+    /// Reads the host's challenge from a raw connection to its port.
+    private func challenge(from stream: TCPStream) async throws -> Data {
+        try await stream.readExactly(AccessGate.challengeLength)
+    }
+
+    /// Anyone who connects to a host learns nothing that identifies it: the
+    /// host's challenge carries neither its endpoint ID nor an SSH banner,
+    /// and a wrong answer gets the connection closed without SSH starting.
+    @Test func hostRevealsNothingToStrangers() async throws {
+        let fixture = try await TunnelFixture.make()
+        let port = try #require(fixture.hostNode.listeningPort)
+        let stream = try await TCPStream.connectToLoopback(port: port)
+
+        let received = try await challenge(from: stream)
+        #expect(received.starts(with: AccessGate.magic))
+        let hostKey = try #require(Data(hexEncoded: fixture.hostRecord.endpointID))
+        #expect(received.range(of: hostKey) == nil)
+
+        try await stream.write(AccessGate.randomBytes(AccessGate.proofLength))
+        let after = try await withTimeout(.seconds(5)) { try await readToEnd(stream) }
+        #expect(after.isEmpty)
+
+        await stream.abort()
+        await fixture.clientNode.close()
+        await fixture.hostNode.close()
+    }
+
+    /// A connection that never answers the challenge is closed after the
+    /// gate's timeout instead of holding a slot.
+    @Test func silentConnectionIsClosed() async throws {
+        let fixture = try await TunnelFixture.make()
+        let port = try #require(fixture.hostNode.listeningPort)
+        let stream = try await TCPStream.connectToLoopback(port: port)
+        _ = try await challenge(from: stream)
+
+        let rest = try await withTimeout(.seconds(10)) { try await readToEnd(stream) }
+        #expect(rest.isEmpty)
+
+        await stream.abort()
+        await fixture.clientNode.close()
+        await fixture.hostNode.close()
+    }
+
+    /// A client that knows the host's gate key passes and reaches SSH: the
+    /// host answers a correct proof with its SSH banner.
+    @Test func correctProofReachesSSH() async throws {
+        let fixture = try await TunnelFixture.make()
+        let port = try #require(fixture.hostNode.listeningPort)
+        let stream = try await TCPStream.connectToLoopback(port: port)
+        let received = try await challenge(from: stream)
+        let nonce = received.dropFirst(AccessGate.magic.count).prefix(AccessGate.nonceLength)
+        let gateKey = try #require(fixture.hostRecord.gateKey)
+
+        try await stream.write(AccessGate.clientProof(gateKey: gateKey, nonce: Data(nonce)))
+        let banner = try await withTimeout(.seconds(5)) { try await stream.readExactly(4) }
+        #expect(banner == Data("SSH-".utf8))
+
+        await stream.abort()
+        await fixture.clientNode.close()
+        await fixture.hostNode.close()
+    }
+
+    /// A device on the account that copies a real host's gate key into a
+    /// record under its own key still fails: the gate passes, but SSH finds
+    /// the real host's key where the record names another.
+    @Test func copiedGateKeyStillFailsTheHostKeyCheck() async throws {
+        let fixture = try await TunnelFixture.make()
+        try fixture.registerClient()
+        let host = fixture.startHost()
+        var forged = makeRecord(
+            endpointID: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.hexEncoded,
+            gateKey: fixture.hostRecord.gateKey,
+            canHost: true
+        )
+        forged.directAddresses = fixture.hostRecord.directAddresses
+
+        await #expect(throws: RemoteAccessError.hostKeyMismatch) {
+            _ = try await fixture.clientNode.connect(to: forged, allowingRelay: false)
+        }
+
+        await fixture.clientNode.close()
+        await fixture.hostNode.close()
+        await host.value
+        fixture.apiServer.stop()
+    }
+
+    /// The limiter keeps each source to its share of waiting connections,
+    /// closing its oldest to make way, and counts an IPv6 /64 as one source.
+    @Test func limiterBoundsEachSource() throws {
+        let a = try SocketAddress(ipAddress: "2001:db8:1:2::1", port: 1)
+        let b = try SocketAddress(ipAddress: "2001:db8:1:2::ffff", port: 2)
+        let c = try SocketAddress(ipAddress: "2001:db8:1:3::1", port: 3)
+        #expect(AccessGateLimiter.source(of: a) == AccessGateLimiter.source(of: b))
+        #expect(AccessGateLimiter.source(of: a) != AccessGateLimiter.source(of: c))
+        #expect(AccessGateLimiter.source(of: try SocketAddress(ipAddress: "10.0.0.1", port: 1)) == "v4:10.0.0.1")
+
+        let limiter = AccessGateLimiter()
+        let channels = (0..<(AccessGateLimiter.maxPerSource + 2)).map { _ in EmbeddedChannel() }
+        for channel in channels {
+            try channel.connect(to: a).wait()
+            limiter.admit(channel)
+        }
+
+        #expect(limiter.count() == AccessGateLimiter.maxPerSource)
+        #expect(!channels[0].isActive)
+        #expect(!channels[1].isActive)
+        #expect(channels.last?.isActive == true)
+    }
+
+    /// A real connection to the host's listener counts against its own
+    /// address while it waits, and stops counting once it closes.
+    @Test func waitingConnectionCountsAgainstItsAddress() async throws {
+        let fixture = try await TunnelFixture.make()
+        let port = try #require(fixture.hostNode.listeningPort)
+        let limiter = fixture.hostNode.gateLimiter
+        let loopback = AccessGateLimiter.source(of: try SocketAddress(ipAddress: "127.0.0.1", port: 0))
+        let stream = try await TCPStream.connectToLoopback(port: port)
+        _ = try await challenge(from: stream)
+
+        #expect(limiter.count(from: loopback) == 1)
+        #expect(limiter.count(from: "unknown") == 0)
+
+        await stream.abort()
+        try await waitUntil { limiter.count() == 0 }
+        await fixture.clientNode.close()
+        await fixture.hostNode.close()
     }
 }

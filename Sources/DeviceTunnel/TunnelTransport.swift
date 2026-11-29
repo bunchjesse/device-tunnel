@@ -32,6 +32,9 @@ protocol IncomingTunnel: Sendable {
 
 /// Dials and accepts tunnel connections.
 protocol TunnelTransport: Sendable {
+    /// This device's endpoint ID.
+    var localEndpointID: String { get }
+
     /// Connects to the device `record` describes: over its direct routes,
     /// and through its relay as well when `allowingRelay` is set and this
     /// device uses relays. Direct routes are always preferred.

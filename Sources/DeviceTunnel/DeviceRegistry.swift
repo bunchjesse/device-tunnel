@@ -12,14 +12,21 @@ public struct DeviceRecord: Codable, Sendable, Hashable, Identifiable {
     /// Revision of the tunnel protocol this build speaks. Bump it on every
     /// protocol change and, if older clients can't be served, raise
     /// `RemoteHostService.minimumProtocolVersion` too.
-    public static let currentProtocolVersion = 2
+    public static let currentProtocolVersion = 6
 
     public var id: String { endpointID }
 
     /// The device's endpoint ID (its Ed25519 public key, lowercase hex).
     public let endpointID: String
 
-    /// User-visible device name, e.g. "Jesse's MacBook Pro".
+    /// The device's ``DeviceIdentity/gateKey``, which a client proves it
+    /// knows before the device, as a host, runs SSH with it. Nil in records
+    /// that predate the access gate, which can't be reached.
+    public var gateKey: Data?
+
+    /// User-visible device name, e.g. "Jesse's MacBook Pro". Any device on
+    /// the account can write any name, so nothing trusts it; tunnels check
+    /// the endpoint ID.
     public var name: String
 
     /// The platform the device runs.
@@ -43,9 +50,11 @@ public struct DeviceRecord: Codable, Sendable, Hashable, Identifiable {
     /// When the device last changed its record.
     public var updatedAt: Date
 
-    /// Creates a record.
+    /// Creates a record. Pass the device's ``DeviceIdentity/gateKey`` as
+    /// `gateKey`, or other devices can't reach it.
     public init(
         endpointID: String,
+        gateKey: Data?,
         name: String,
         platform: DevicePlatform,
         canHost: Bool,
@@ -55,6 +64,7 @@ public struct DeviceRecord: Codable, Sendable, Hashable, Identifiable {
         updatedAt: Date = Date()
     ) {
         self.endpointID = endpointID
+        self.gateKey = gateKey
         self.name = name
         self.platform = platform
         self.canHost = canHost
@@ -78,8 +88,8 @@ public struct DeviceRecord: Codable, Sendable, Hashable, Identifiable {
 /// ``DeviceRecord``. iCloud Keychain syncs those items end to end encrypted
 /// to every device signed in to the same Apple Account, and a new device can
 /// only join that sync after being approved with the passcode of one of the
-/// account's existing devices. Membership in this list is what makes a device
-/// eligible to ask a host for access.
+/// account's existing devices. A device listed here and not switched off is
+/// in the ``CircleOfTrust``.
 public struct DeviceRegistry: Sendable {
     private let store: any KeychainStoring
     private let service: String
@@ -127,7 +137,9 @@ public struct DeviceRegistry: Sendable {
         try store.write(data, service: service, account: record.endpointID, synchronized: true)
     }
 
-    /// Removes a device's record from every device on the account.
+    /// Removes a device's record from every device on the account, for a
+    /// device that is gone for good. A device that's still signed in
+    /// publishes its record again.
     public func remove(endpointID: String) throws {
         try store.delete(service: service, account: endpointID, synchronized: true)
     }

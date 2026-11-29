@@ -7,16 +7,11 @@ struct ClientHello: Codable, Sendable, Equatable {
 }
 
 /// The host's answer on the control stream.
-///
-/// `pendingApproval` is provisional: the host sends a second, final reply
-/// on the same stream once its user decides.
 enum HostReply: Codable, Sendable, Equatable {
     /// The device may use the host's API with `token`.
     case approved(token: String, hostName: String)
-    /// The host's user hasn't decided yet.
-    case pendingApproval(hostName: String)
-    /// The host's user refused this device.
-    case denied(hostName: String)
+    /// The device or the host is switched off in the ``CircleOfTrust``.
+    case excluded(hostName: String)
     /// The device isn't in the host's copy of the registry, usually because
     /// iCloud Keychain hasn't delivered its record there yet.
     case unknownDevice

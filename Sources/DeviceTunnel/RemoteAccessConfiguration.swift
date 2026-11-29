@@ -29,8 +29,9 @@ public struct RemoteAccessConfiguration: Sendable, Hashable {
     public let serviceType: String?
 
     /// Names one of several processes of the same build on one Mac, giving
-    /// each its own identity and approvals so they act as different
-    /// devices. The registry stays shared. Nil for a normal install.
+    /// each its own identity so they act as different devices. The
+    /// registry and the circle's switches stay shared. Nil for a normal
+    /// install.
     public let localInstance: String?
 
     /// Creates a configuration. `protocolName` and `serviceType` should
@@ -63,7 +64,7 @@ public struct RemoteAccessConfiguration: Sendable, Hashable {
     /// Service holding one synchronized record per device on the account.
     var registryService: String { keychainServicePrefix + ".remote.devices" }
 
-    /// Service holding this host's approval decisions. Never synchronized,
-    /// so a device on the account can't approve itself.
-    var approvalsService: String { keychainServicePrefix + ".remote.approvals" + localSuffix }
+    /// Service holding one synchronized item per device switched off in
+    /// the ``CircleOfTrust``, under its endpoint ID.
+    var exclusionsService: String { keychainServicePrefix + ".remote.exclusions" }
 }

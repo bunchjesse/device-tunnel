@@ -54,7 +54,7 @@ struct RelayTunnelTests {
     /// with the host's direct addresses unless `withDirectAddresses` is off.
     private func makeRelayedFixture(relay: InProcessRelay, withDirectAddresses: Bool = false) async throws -> (TunnelFixture, DeviceRecord) {
         let fixture = try await TunnelFixture.make()
-        try fixture.approveClient()
+        try fixture.registerClient()
         fixture.hostNode.setRelay(relay.address)
         fixture.clientNode.setDialsThroughRelays(true)
         _ = try await fixture.hostNode.waitForRelayStatus { $0 == .registered }
@@ -74,13 +74,11 @@ struct RelayTunnelTests {
         let (fixture, relayOnly) = try await makeRelayedFixture(relay: relay)
         let devices = Locked<[RemoteHostService.ConnectedDevice]>([])
         let service = RemoteHostService(node: fixture.hostNode, environment: RemoteHostService.Environment(
-            registry: fixture.registry,
-            approvals: fixture.approvals,
+            circle: fixture.hostCircle,
             hostName: { "Studio" },
             localPort: { [apiPort = fixture.apiPort] in apiPort },
             token: { _ in "token" },
             revokeToken: { _ in },
-            requestApproval: { _ in .approved },
             isAcceptingConnections: { true },
             connectionsChanged: { list in devices.value = list }
         ))
@@ -201,13 +199,16 @@ struct RelayAddressTests {
         #expect(RemoteNode.canonicalRelayAddress("") == nil)
     }
 
-    /// A record without a `relayAddress` key decodes with no relay, and a
-    /// record's relay survives the round trip through the registry's JSON.
+    /// A record without a `relayAddress` key decodes with no relay, one
+    /// from protocol 2 decodes without a gate key, and a record's relay
+    /// survives the round trip through the registry's JSON.
     @Test func recordsDecodeWithAndWithoutARelay() throws {
         let withoutRelay = Data("""
         {"endpointID":"ab","name":"Studio","platform":"macOS","canHost":true,"directAddresses":[],"protocolVersion":2,"updatedAt":0}
         """.utf8)
-        #expect(try JSONDecoder().decode(DeviceRecord.self, from: withoutRelay).relayAddress == nil)
+        let decodedOld = try JSONDecoder().decode(DeviceRecord.self, from: withoutRelay)
+        #expect(decodedOld.relayAddress == nil)
+        #expect(decodedOld.gateKey == nil)
 
         let record = makeRecord(endpointID: "ab", canHost: true, relayAddress: "relay.example.com:3340")
         let decoded = try JSONDecoder().decode(DeviceRecord.self, from: JSONEncoder().encode(record))

@@ -168,31 +168,74 @@ struct DeviceRegistryTests {
     }
 }
 
-struct DeviceApprovalsTests {
-    /// Decisions round-trip, and forgetting one makes the device ask again.
-    @Test func decisionsAreRecordedAndForgotten() throws {
-        let approvals = DeviceApprovals(store: InMemoryKeychainStore(), configuration: makeConfiguration())
+struct DeviceKeyTests {
+    /// The gate key is fixed for a key, differs between keys, and isn't
+    /// the private key.
+    @Test func gateKeyIsDerivedFromTheDeviceKey() throws {
+        let secret = Data(repeating: 1, count: 32)
+        let identity = try DeviceIdentity(secretKey: secret)
 
-        try approvals.record(DeviceApproval(endpointID: "a", deviceName: "iPhone", decision: .approved))
-        try approvals.record(DeviceApproval(endpointID: "b", deviceName: "iPad", decision: .denied))
-        #expect(try approvals.decision(for: "a") == .approved)
-        #expect(try approvals.decision(for: "b") == .denied)
-        #expect(try approvals.decision(for: "c") == nil)
+        #expect(identity.gateKey.count == 32)
+        #expect(identity.gateKey == (try DeviceIdentity(secretKey: secret)).gateKey)
+        #expect(identity.gateKey != (try DeviceIdentity(secretKey: Data(repeating: 2, count: 32))).gateKey)
+        #expect(identity.gateKey != secret)
+    }
+}
 
-        try approvals.remove(endpointID: "a")
-        #expect(try approvals.decision(for: "a") == nil)
+struct CircleOfTrustTests {
+    /// Every registered device is in the circle until someone switches it
+    /// off, and switching it back on restores it; the switch says nothing
+    /// for a device that isn't on the account.
+    @Test func registeredDevicesAreInUntilSwitchedOff() throws {
+        let circle = CircleOfTrust(store: InMemoryKeychainStore(), configuration: makeConfiguration())
+        try circle.registry.publish(makeRecord(endpointID: "a", name: "iPhone"))
+        try circle.registry.publish(makeRecord(endpointID: "b", name: "Studio"))
+
+        #expect(try circle.devices().map(\.isIncluded) == [true, true])
+        #expect(try circle.member("a") != nil)
+        #expect(try circle.member("unknown") == nil)
+
+        try circle.setIncluded(false, endpointID: "a")
+        #expect(try circle.member("a") == nil)
+        #expect(try circle.devices().first { $0.id == "a" }?.isIncluded == false)
+        #expect(try circle.member("b") != nil)
+
+        try circle.setIncluded(true, endpointID: "a")
+        #expect(try circle.member("a") != nil)
     }
 
-    /// Approvals are local to the host and never reach another device on
-    /// the account, so no device can grant itself access through sync.
-    @Test func approvalsNeverSynchronize() throws {
+    /// A switch flipped on one device applies on every device on the
+    /// account, so any device can switch any device off.
+    @Test func switchesSynchronize() throws {
         let synced = InMemoryKeychainStore.SyncedStorage()
         let configuration = makeConfiguration()
-        let host = DeviceApprovals(store: InMemoryKeychainStore(synced: synced), configuration: configuration)
-        try host.record(DeviceApproval(endpointID: "a", deviceName: "iPhone", decision: .approved))
+        let mac = CircleOfTrust(store: InMemoryKeychainStore(synced: synced), configuration: configuration)
+        let phone = CircleOfTrust(store: InMemoryKeychainStore(synced: synced), configuration: configuration)
+        try mac.registry.publish(makeRecord(endpointID: "phone"))
 
-        let otherDevice = DeviceApprovals(store: InMemoryKeychainStore(synced: synced), configuration: configuration)
-        #expect(try otherDevice.all().isEmpty)
+        try mac.setIncluded(false, endpointID: "phone")
+
+        #expect(try !phone.includes("phone"))
+        #expect(try phone.member("phone") == nil)
+    }
+
+    /// A device switched off stays off when it publishes its record again,
+    /// and when its record is removed and comes back: the switch is its own
+    /// item, not a field the device writes.
+    @Test func republishingDoesNotSwitchADeviceBackOn() throws {
+        let circle = CircleOfTrust(store: InMemoryKeychainStore(), configuration: makeConfiguration())
+        var record = makeRecord(endpointID: "a")
+        try circle.registry.publish(record)
+        try circle.setIncluded(false, endpointID: "a")
+
+        record.name = "Renamed"
+        try circle.registry.publish(record)
+        #expect(try circle.member("a") == nil)
+
+        try circle.remove(endpointID: "a")
+        #expect(try circle.registry.record(for: "a") == nil)
+        try circle.registry.publish(record)
+        #expect(try circle.member("a") == nil)
     }
 }
 

@@ -125,9 +125,11 @@ func makeConfiguration(discovery: Bool = false) -> RemoteAccessConfiguration {
     )
 }
 
-/// A record for a device with `endpointID`.
+/// A record for a device with `endpointID`. The default gate key makes it
+/// a current-protocol record; pass nil for one from an older build.
 func makeRecord(
     endpointID: String,
+    gateKey: Data? = Data(repeating: 7, count: 32),
     name: String = "Test Device",
     platform: DevicePlatform = .iOS,
     canHost: Bool = false,
@@ -136,6 +138,7 @@ func makeRecord(
 ) -> DeviceRecord {
     DeviceRecord(
         endpointID: endpointID,
+        gateKey: gateKey,
         name: name,
         platform: platform,
         canHost: canHost,
@@ -164,6 +167,12 @@ actor StateRecorder {
 }
 
 extension RemoteHostLink.State {
+    /// Whether the circle keeps the link from connecting.
+    var isExcluded: Bool {
+        if case .excluded = self { return true }
+        return false
+    }
+
     /// The listener port of a connected state, or nil.
     var connectedPort: UInt16? {
         if case .connected(let port, _, _) = self { return port }
@@ -180,9 +189,14 @@ extension RemoteHostLink.State {
 /// A transport whose dials a test scripts: every `connect(to:allowingRelay:)`
 /// is logged and answered by `dial`, which learns whether the relay was allowed.
 final class ScriptedTransport: TunnelTransport {
+    /// The endpoint ID the scripted device claims.
+    static let endpointID = "scripted-client"
+
     let dials = DialLog()
     /// Answers each dial, told whether the relay was allowed.
     private let dial: @Sendable (DeviceRecord, _ allowingRelay: Bool) async throws -> any TunnelConnection
+
+    var localEndpointID: String { Self.endpointID }
 
     /// A transport that answers every dial with `dial`.
     init(dial: @escaping @Sendable (DeviceRecord) async throws -> any TunnelConnection) {

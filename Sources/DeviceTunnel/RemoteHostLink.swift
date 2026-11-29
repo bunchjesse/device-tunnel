@@ -21,19 +21,28 @@ import Synchronization
 /// right away, every ``directProbeInterval``, and whenever the network,
 /// routes, or the host's record change — and the first direct tunnel the
 /// host approves takes its place on the same listener.
+///
+/// The ``CircleOfTrust`` decides who connects. The link dials only while
+/// both this device and the host are in it, and waits in
+/// ``State/excluded(hostName:)`` otherwise, or when the host says one of
+/// them is switched off; call ``circleChanged()`` after rereading the
+/// registry or flipping a switch so it acts on the change at once.
+///
+/// Every process on this device can connect to the loopback port, and
+/// reaches the host as this device. Send the host's token with every
+/// request, and don't hand the port to code you don't trust.
 public actor RemoteHostLink {
     /// Where the link stands.
     public enum State: Sendable, Equatable {
         /// Trying to reach the host.
         case connecting
-        /// The host's user hasn't approved this device yet.
-        case awaitingApproval(hostName: String)
+        /// This device or the host is switched off in the circle, so the
+        /// link doesn't connect until ``RemoteHostLink/circleChanged()``
+        /// finds both back in it.
+        case excluded(hostName: String)
         /// The host's API is reachable at `127.0.0.1:port` with `token`,
         /// through a tunnel that takes `path`.
         case connected(port: UInt16, token: String, path: ConnectionPath)
-        /// The host's user refused this device. The link stops until
-        /// ``reconnect()``.
-        case denied(hostName: String)
         /// The host hasn't received this device's registry record yet.
         case notRecognized
         /// Local Network privacy blocked the dial; only the user can fix
@@ -57,10 +66,17 @@ public actor RemoteHostLink {
     /// The wait before asking a host that didn't recognize this device
     /// again. iCloud Keychain usually delivers the record within seconds.
     static let notRecognizedRetry: Duration = .seconds(10)
+    /// The wait before checking the circle again while it keeps this link
+    /// out, unless ``circleChanged()`` cuts it short. A host that said one
+    /// of the two is switched off may just have a stale copy of the switch.
+    static let excludedRetry: Duration = .seconds(60)
     /// How often a relayed tunnel dials the host's direct routes again.
     static let directProbeInterval: Duration = .seconds(30)
     /// How long one dial, every route raced, may take to produce a tunnel.
     static let dialTimeout: Duration = .seconds(20)
+    /// What ``State/unavailable(reason:)`` says when the two devices'
+    /// versions can't talk to each other.
+    static let updateBothDevices = "Update the app on both devices to connect."
 
     /// The host's endpoint ID.
     public nonisolated let hostEndpointID: String
@@ -105,6 +121,8 @@ public actor RemoteHostLink {
     /// Set when something that could open a direct path changed during a
     /// probe, so that if the probe fails, the next goes at once.
     private var probeImmediately = false
+    /// The devices this link may connect between.
+    private let circle: CircleOfTrust
 
     /// A host record's routes, as far as redialing cares.
     private struct Routes: Equatable {
@@ -122,15 +140,26 @@ public actor RemoteHostLink {
 
     /// Creates a link to `host` over `node`. Call ``start()`` to begin
     /// connecting; `onStateChange` receives every state transition.
-    public init(node: RemoteNode, host: DeviceRecord, onStateChange: @escaping @Sendable (State) async -> Void) {
-        self.init(transport: node, host: host, onStateChange: onStateChange)
+    public init(
+        node: RemoteNode,
+        host: DeviceRecord,
+        circle: CircleOfTrust,
+        onStateChange: @escaping @Sendable (State) async -> Void
+    ) {
+        self.init(transport: node, host: host, circle: circle, onStateChange: onStateChange)
     }
 
-    init(transport: any TunnelTransport, host: DeviceRecord, onStateChange: @escaping @Sendable (State) async -> Void) {
+    init(
+        transport: any TunnelTransport,
+        host: DeviceRecord,
+        circle: CircleOfTrust,
+        onStateChange: @escaping @Sendable (State) async -> Void
+    ) {
         self.transport = transport
         self.latestHost = Mutex(host)
         self.hostEndpointID = host.endpointID
         self.dialedRoutes = Routes(host)
+        self.circle = circle
         self.onStateChange = onStateChange
     }
 
@@ -167,10 +196,40 @@ public actor RemoteHostLink {
         start()
     }
 
+    /// Tells the link the circle may have changed: the app reread the
+    /// registry, or someone flipped a switch. A link kept out by the circle
+    /// checks again now, and a connected one disconnects if this device or
+    /// the host has left it, or if the circle can't be read.
+    public func circleChanged() {
+        guard loopTask != nil else { return }
+        if connection != nil {
+            let admitted: Bool
+            do {
+                admitted = try admittedByCircle()
+            } catch {
+                RemoteLog.link.error("Couldn't read the circle: \(error.localizedDescription, privacy: .public)")
+                admitted = false
+            }
+            guard !admitted else { return }
+            RemoteLog.link.notice("\(self.hostName, privacy: .public) or this device left the circle")
+            reconnect()
+            return
+        }
+        if case .excluded = state {
+            retryWait?.cancel()
+        }
+    }
+
+    /// Whether this device and the host are both switched on in the
+    /// circle, as this device's Keychain holds it.
+    private func admittedByCircle() throws -> Bool {
+        try circle.includes(transport.localEndpointID) && circle.includes(hostEndpointID)
+    }
+
     /// Adopts the host's latest registry record. Callable from anywhere
     /// without waiting, and the most recent call wins however the calls are
     /// scheduled. New addresses redial at once unless the link is connected
-    /// or waiting on the host's user.
+    /// or kept out by the circle.
     public nonisolated func update(host newHost: DeviceRecord) {
         latestHost.withLock { $0 = newHost }
         Task { await self.hostUpdated() }
@@ -186,8 +245,8 @@ public actor RemoteHostLink {
     /// Tells the link a new way to reach the host turned up, such as a
     /// Bonjour advertisement, or that this device started using relays.
     /// Redials now, abandoning a dial in progress, unless the link is
-    /// connected or waiting on the host's user; a relayed tunnel looks for
-    /// a direct one.
+    /// connected or kept out by the circle; a relayed tunnel looks for a
+    /// direct one.
     public func routesChanged() {
         redialSoon(restartingDial: true)
     }
@@ -212,7 +271,7 @@ public actor RemoteHostLink {
             }
             return
         }
-        if case .awaitingApproval = state { return }
+        if case .excluded = state { return }
         if let retryWait {
             retryWait.cancel()
         } else if restartingDial, isDialing {
@@ -279,8 +338,22 @@ public actor RemoteHostLink {
     /// Dials the host and handshakes once, then serves the tunnel until it
     /// closes. Commits nothing to the actor until it has checked its
     /// generation, so every `await` on this path must be followed by that check.
+    ///
+    /// Dials only while this device and the host are both in the circle.
+    /// A Keychain error reading the circle counts as unavailable, never as
+    /// admitted.
     private func attempt(backoff: Duration, generation: Int) async -> Outcome {
         let host = latestHost.withLock { $0 }
+        do {
+            guard try admittedByCircle() else {
+                await setState(.excluded(hostName: host.name), generation: generation)
+                return .retry(after: Self.excludedRetry, resetBackoff: true)
+            }
+        } catch {
+            RemoteLog.link.error("Couldn't read the circle: \(error.localizedDescription, privacy: .public)")
+            await setState(.unavailable(reason: "This device couldn't read its device list."), generation: generation)
+            return .retry(after: backoff, resetBackoff: false)
+        }
         dialedRoutes = Routes(host)
         isDialing = true
         await setState(.connecting, generation: generation)
@@ -300,11 +373,10 @@ public actor RemoteHostLink {
         }
 
         let reply: HostReply
+        let control: any ByteStream
         do {
-            // The wait for approval has no deadline, so a link stopped
-            // meanwhile must close the connection to end it.
-            reply = try await withTaskCancellationHandler {
-                try await handshake(on: connection, generation: generation)
+            (reply, control) = try await withTaskCancellationHandler {
+                try await handshake(on: connection)
             } onCancel: {
                 connection.close(reason: "link stopped")
             }
@@ -320,25 +392,23 @@ public actor RemoteHostLink {
 
         switch reply {
         case .approved(let token, _):
+            try? await control.finish()
             return await serve(connection, token: token, backoff: backoff, generation: generation)
-        case .denied(let hostName):
-            connection.close(reason: "denied")
-            await setState(.denied(hostName: hostName), generation: generation)
-            return .stop
+        case .excluded(let hostName):
+            connection.close(reason: "excluded")
+            await setState(.excluded(hostName: hostName), generation: generation)
+            return .retry(after: Self.excludedRetry, resetBackoff: true)
         case .unknownDevice:
             connection.close(reason: "not recognized")
             await setState(.notRecognized, generation: generation)
             return .retry(after: Self.notRecognizedRetry, resetBackoff: true)
         case .unsupportedProtocol:
             connection.close(reason: "unsupported protocol")
-            await setState(.unavailable(reason: "Update the app on both devices to connect."), generation: generation)
+            await setState(.unavailable(reason: Self.updateBothDevices), generation: generation)
             return .stop
         case .unavailable(let reason):
             connection.close(reason: "unavailable")
             await setState(.unavailable(reason: reason), generation: generation)
-            return .retry(after: backoff, resetBackoff: false)
-        case .pendingApproval:
-            connection.close(reason: "unexpected reply")
             return .retry(after: backoff, resetBackoff: false)
         }
     }
@@ -463,11 +533,13 @@ public actor RemoteHostLink {
         defer { isProbeHandshaking = false }
         let reply: HostReply
         do {
-            reply = try await withTaskCancellationHandler {
-                try await handshake(on: direct, generation: generation, waitsForApproval: false)
+            let control: any ByteStream
+            (reply, control) = try await withTaskCancellationHandler {
+                try await handshake(on: direct)
             } onCancel: {
                 direct.close(reason: "link stopped")
             }
+            try? await control.finish()
         } catch {
             RemoteLog.link.debug("Direct handshake with \(self.hostName, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             direct.close(reason: "handshake failed")
@@ -529,6 +601,8 @@ public actor RemoteHostLink {
             return .retry(after: Self.notRecognizedRetry, resetBackoff: true)
         case .localNetworkDenied?:
             await setState(.localNetworkDenied, generation: generation)
+        case .outdatedPeer?:
+            await setState(.unavailable(reason: Self.updateBothDevices), generation: generation)
         default:
             RemoteLog.link.info("Couldn't reach \(self.hostName, privacy: .public): \(error.localizedDescription, privacy: .public)")
             await setState(.unreachable(reason: error.localizedDescription), generation: generation)
@@ -536,22 +610,15 @@ public actor RemoteHostLink {
         return .retry(after: backoff, resetBackoff: false)
     }
 
-    /// Says hello on a new tunnel and returns the host's answer. With
-    /// `waitsForApproval`, a host that has to ask its user first is waited
-    /// on, without a deadline; otherwise its `pendingApproval` is returned.
-    private func handshake(on connection: any TunnelConnection, generation: Int, waitsForApproval: Bool = true) async throws -> HostReply {
+    /// Says hello on a new tunnel and returns the host's answer with the
+    /// control stream it came on.
+    private func handshake(on connection: any TunnelConnection) async throws -> (HostReply, any ByteStream) {
         let control = try await withTimeout(.seconds(10), discardingLateResult: Self.abandon) {
             try await connection.openStream()
         }
         try await FrameCodec.write(ClientHello(protocolVersion: DeviceRecord.currentProtocolVersion), to: control)
-        var reply = try await withTimeout(.seconds(15)) { try await FrameCodec.read(HostReply.self, from: control) }
-        if case .pendingApproval(let hostName) = reply, waitsForApproval {
-            await setState(.awaitingApproval(hostName: hostName), generation: generation)
-            // No deadline: the host's user may take a while to walk over.
-            reply = try await FrameCodec.read(HostReply.self, from: control)
-        }
-        try? await control.finish()
-        return reply
+        let reply = try await withTimeout(.seconds(15)) { try await FrameCodec.read(HostReply.self, from: control) }
+        return (reply, control)
     }
 
     /// Publishes `newState` unless the loop that computed it has been replaced.
@@ -565,9 +632,8 @@ public actor RemoteHostLink {
     private var stateLabel: String {
         switch state {
         case .connecting: "connecting"
-        case .awaitingApproval: "awaitingApproval"
+        case .excluded: "excluded"
         case .connected(let port, _, let path): "connected(port: \(port), \(path))"
-        case .denied: "denied"
         case .notRecognized: "notRecognized"
         case .localNetworkDenied: "localNetworkDenied"
         case .unavailable: "unavailable"
@@ -605,7 +671,7 @@ public actor RemoteHostLink {
         listener = nil
         listenerID = nil
         listenerPort = nil
-        // A link that stopped (a declined device) stays stopped.
+        // A stopped link stays stopped.
         if loopTask != nil {
             reconnect()
         }

@@ -12,10 +12,11 @@ public enum RemoteAccessError: Error, LocalizedError, Equatable {
     case unexpectedEndOfStream
     /// A local TCP listener or connection failed.
     case localSocketFailed(String)
-    /// The host presented a key other than the one its registry record names.
+    /// The device that answered isn't the host the record names: it
+    /// couldn't prove the host's gate key, or presented another SSH key.
     case hostKeyMismatch
-    /// The host's copy of the registry doesn't list this device yet, so it
-    /// turned the device's key away.
+    /// The host turned the device's key away: its copy of the registry
+    /// doesn't list this device yet, or it couldn't read its Keychain.
     case notRecognized
     /// The host's record lists no address to reach it at.
     case noRoute
@@ -23,6 +24,9 @@ public enum RemoteAccessError: Error, LocalizedError, Equatable {
     case localNetworkDenied
     /// The relay turned the connection down.
     case relayRefused(RelayRefusal)
+    /// The other device runs a build too old for this protocol revision:
+    /// its record lacks a gate key, or its gate speaks a different revision.
+    case outdatedPeer
 
     public var errorDescription: String? {
         switch self {
@@ -39,6 +43,7 @@ public enum RemoteAccessError: Error, LocalizedError, Equatable {
         case .relayRefused(.busy): "The relay is busy."
         case .relayRefused(.namespaceNotAllowed): "The relay doesn't serve this app."
         case .relayRefused: "The relay refused the connection."
+        case .outdatedPeer: "The other device needs a newer version of the app."
         }
     }
 }
@@ -151,28 +156,6 @@ func withTimeout<T: Sendable>(
                 race.settle(with: .failure(RemoteAccessError.timedOut))
             },
         ]
-    }
-}
-
-/// Returns the result of whichever of `first` and `second` finishes first.
-///
-/// Neither is cancelled: the other keeps running to completion on its own,
-/// which suits waits that ignore cancellation, like one on another task's
-/// value or a SwiftNIO future. That's why it doesn't use ``RaceOutcome``,
-/// which cancels the loser.
-func firstFinished<T: Sendable>(
-    _ first: @escaping @Sendable () async -> T,
-    _ second: @escaping @Sendable () async -> T
-) async -> T {
-    let continuation = Mutex<CheckedContinuation<T, Never>?>(nil)
-    return await withCheckedContinuation { resume in
-        continuation.withLock { $0 = resume }
-        for operation in [first, second] {
-            Task {
-                let value = await operation()
-                continuation.withLock { $0.take() }?.resume(returning: value)
-            }
-        }
     }
 }
 
