@@ -85,6 +85,8 @@ public final class RemoteNode: Sendable {
         var browser: ServiceBrowser?
         /// Rebinds a listener that failed, while it's trying.
         var rebind: Task<Void, Never>?
+        /// Coalesces bursts of `NWPathMonitor` callbacks before notifying links.
+        var networkChangeDebounce: Task<Void, Never>?
         var addressObservers: [@Sendable () -> Void] = []
         var networkObservers: [@Sendable () -> Void] = []
         var routeObservers: [@Sendable (Set<String>) -> Void] = []
@@ -374,29 +376,45 @@ public final class RemoteNode: Sendable {
     /// and discovery. Tunnels already open stay open until their peers or
     /// owners close them.
     public func close() async {
-        let (listener, monitor, browser, rebind, relay) = state.withLock { state in
+        let (listener, advertiser, monitor, browser, rebind, networkDebounce, relay) = state.withLock { state in
             state.isClosed = true
             state.addressObservers = []
             state.networkObservers = []
             state.routeObservers = []
             state.relayObservers = []
             state.relayGeneration += 1
-            defer { state.relay = nil }
-            return (state.listener, state.networkMonitor, state.browser, state.rebind, state.relay?.registration)
+            defer {
+                state.relay = nil
+                state.advertiser = nil
+                state.networkChangeDebounce = nil
+            }
+            return (state.listener, state.advertiser, state.networkMonitor, state.browser, state.rebind, state.networkChangeDebounce, state.relay?.registration)
         }
         relay?.stop()
         rebind?.cancel()
+        networkDebounce?.cancel()
         monitor?.stop()
         browser?.cancel()
+        advertiser?.cancel()
         incoming.finish()
         try? await listener?.close().get()
     }
 
     private func networkPathChanged() {
-        renewAdvertisement()
-        refreshDirectAddresses()
-        let observers = state.withLock { $0.isClosed ? [] : $0.networkObservers }
-        observers.forEach { $0() }
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.renewAdvertisement()
+            self.refreshDirectAddresses()
+            let observers = self.state.withLock { $0.isClosed ? [] : $0.networkObservers }
+            observers.forEach { $0() }
+        }
+        let previous = state.withLock { state -> Task<Void, Never>? in
+            guard !state.isClosed else { return task }
+            defer { state.networkChangeDebounce = task }
+            return state.networkChangeDebounce
+        }
+        previous?.cancel()
     }
 
     /// Advertises under a fresh random name and salt, so the advertisement

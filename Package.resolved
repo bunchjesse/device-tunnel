@@ -1,13 +1,13 @@
 {
-  "originHash" : "ab7b39558df7bb957150c3cbf6fb38c46b7924e9973f3f767c50bee56e47d1f0",
+  "originHash" : "ba14429c71aee185dc132ae20646805c238fc29b7c953affb7333b5723fe90c2",
   "pins" : [
     {
       "identity" : "rendezvous-relay",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/bunchjesse/rendezvous-relay.git",
       "state" : {
-        "revision" : "aeacd438166da6376c001d221f225de0c69e1628",
-        "version" : "0.1.2"
+        "revision" : "e3ee5a34f47c238ed08e70385dfcd05e8b5d7d71",
+        "version" : "0.1.3"
       }
     },
     {

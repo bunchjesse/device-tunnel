@@ -25,6 +25,19 @@ public protocol KeychainStoring: Sendable {
     func write(_ data: Data, service: String, account: String, synchronized: Bool) throws
     /// Deletes an item. Deleting a missing item is not an error.
     func delete(service: String, account: String, synchronized: Bool) throws
+    /// Stores `data` only if no item exists yet, returning the stored value
+    /// (the existing one if another process created it first).
+    func createIfAbsent(_ data: Data, service: String, account: String, synchronized: Bool) throws -> Data
+}
+
+extension KeychainStoring {
+    public func createIfAbsent(_ data: Data, service: String, account: String, synchronized: Bool) throws -> Data {
+        if let existing = try read(service: service, account: account, synchronized: synchronized) {
+            return existing
+        }
+        try write(data, service: service, account: account, synchronized: synchronized)
+        return data
+    }
 }
 
 /// A Keychain failure carrying the Security framework status.
@@ -112,7 +125,41 @@ public struct SystemKeychainStore: KeychainStoring {
             ? kSecAttrAccessibleAfterFirstUnlock
             : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let addStatus = SecItemAdd(query as CFDictionary, nil)
-        guard addStatus == errSecSuccess else { throw KeychainError(status: addStatus) }
+        switch addStatus {
+        case errSecSuccess:
+            return
+        case errSecDuplicateItem:
+            var retryQuery = baseQuery(service: service, synchronized: synchronized)
+            retryQuery[kSecAttrAccount as String] = account
+            let retryStatus = SecItemUpdate(retryQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            guard retryStatus == errSecSuccess else { throw KeychainError(status: retryStatus) }
+        default:
+            throw KeychainError(status: addStatus)
+        }
+    }
+
+    public func createIfAbsent(_ data: Data, service: String, account: String, synchronized: Bool) throws -> Data {
+        if let existing = try read(service: service, account: account, synchronized: synchronized) {
+            return existing
+        }
+        var query = baseQuery(service: service, synchronized: synchronized)
+        query[kSecAttrAccount as String] = account
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = synchronized
+            ? kSecAttrAccessibleAfterFirstUnlock
+            : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addStatus = SecItemAdd(query as CFDictionary, nil)
+        switch addStatus {
+        case errSecSuccess:
+            return data
+        case errSecDuplicateItem:
+            if let existing = try read(service: service, account: account, synchronized: synchronized) {
+                return existing
+            }
+            throw KeychainError(status: errSecDuplicateItem)
+        default:
+            throw KeychainError(status: addStatus)
+        }
     }
 
     public func delete(service: String, account: String, synchronized: Bool) throws {
@@ -187,6 +234,15 @@ public final class InMemoryKeychainStore: KeychainStoring {
     public func delete(service: String, account: String, synchronized: Bool) throws {
         let key = ItemKey(service: service, account: account)
         items(synchronized) { $0[key] = nil }
+    }
+
+    public func createIfAbsent(_ data: Data, service: String, account: String, synchronized: Bool) throws -> Data {
+        let key = ItemKey(service: service, account: account)
+        return items(synchronized) { map in
+            if let existing = map[key] { return existing }
+            map[key] = data
+            return data
+        }
     }
 
     private func items<T>(_ synchronized: Bool, _ body: (inout [ItemKey: Data]) -> T) -> T {

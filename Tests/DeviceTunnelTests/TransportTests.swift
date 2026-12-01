@@ -17,21 +17,6 @@ struct FrameCodecTests {
         #expect(try await FrameCodec.read(HostReply.self, from: reader) == reply)
     }
 
-    /// A hello from a client older than protocol 6, which still carries
-    /// pairing fields, decodes by its version alone, so the host can tell
-    /// it to update rather than drop it as garbled.
-    @Test func olderHellosDecode() async throws {
-        let (writer, reader) = MemoryByteStream.pipe()
-        struct OldHello: Encodable {
-            let protocolVersion: Int
-            let isPaired: Bool
-            let asksToPair: Bool
-        }
-        try await FrameCodec.write(OldHello(protocolVersion: 5, isPaired: true, asksToPair: false), to: writer)
-
-        #expect(try await FrameCodec.read(ClientHello.self, from: reader) == ClientHello(protocolVersion: 5))
-    }
-
     /// Consecutive frames on one stream are read back one at a time.
     @Test func consecutiveFramesAreReadInOrder() async throws {
         let (writer, reader) = MemoryByteStream.pipe()

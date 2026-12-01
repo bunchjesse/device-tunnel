@@ -31,7 +31,7 @@ flowchart LR
 - **Access gate.** Before SSH starts, a host sends a nonce and a tag proving it knows its gate key, and the client must answer with a proof under the same key (`AccessGate`). Anyone without the account's records never reaches SSH, so they never see the host's key and can't use up its handshake slots. Connections waiting at the gate are bounded per source address.
 - **Discovery.** A host listens on every interface, advertises over Bonjour under a random name with a salted tag keyed by its gate key — never its endpoint ID or device name — and renews that advertisement whenever its network changes. It also publishes its addresses (and their forward-confirmed DNS names) in its record. Clients browse for the service type and recognize the tags of hosts they've dialed before, whose gate keys they learned from those hosts' records (`ServiceBrowser`).
 - **Dialing.** A client races every route it knows — Bonjour results first, then the record's addresses — and the first to pass the access gate and finish the SSH handshake wins (`RemoteNode`). A record without a gate key comes from a build too old to reach, and the dial fails with `outdatedPeer`. If the host publishes a relay and the client allows relays, the relay joins the race 750 ms late, so a direct route that answers always wins. A relayed tunnel keeps probing direct routes and moves onto one as soon as it works (`RemoteHostLink`).
-- **Circle of trust.** A device is in the circle while its record is in the registry and nobody switched it off (`CircleOfTrust`). Every device in the circle can reach every other one in both directions; there's nothing to approve. Holding the account's iCloud Keychain is the credential: only a device signed in to the account, approved with an existing device's passcode, running an app with the access group's team signature, can read or write the registry. Any device can switch any device off, or back on, with `CircleOfTrust.setIncluded(_:endpointID:)`; the switch is a synchronized item of its own, so it reaches every device and republishing a record never clears it. A switched-off device is turned away by every host and dials none. It still holds the account's Keychain, so it could switch itself back on: the switch keeps out a device the user doesn't want in the circle, and a lost or stolen one is shut out by removing it from the Apple Account, which takes iCloud Keychain away from it.
+- **Circle of trust.** A device is in the circle while its record is in the registry and nobody switched it off (`CircleOfTrust`). Every device in the circle can reach every other one in both directions; there's nothing to approve. Holding the account's iCloud Keychain is the credential: only a device signed in to the account, approved with an existing device's passcode, running an app with the access group's team signature, can read or write the registry. Any device can switch any device off, or back on, with `CircleOfTrust.updateIncluded(_:endpointID:)` (or `setIncluded(_:endpointID:)`); the switch is a synchronized item of its own, so it reaches every device and republishing a record never clears it. A switched-off device is turned away by every host (after the access gate and SSH auth, so it gets an explicit `.excluded` answer) and dials none. Because switches are keyed by endpoint ID and every account device holds the Keychain, a switched-off device could switch itself back on or re-register under a fresh identity: the switch keeps out a device the user doesn't want in the circle, and a lost or stolen one is shut out by removing it from the Apple Account, which takes iCloud Keychain away from it.
 - **What outsiders can't do.** Anyone without the account's registry fails the access gate and never reaches SSH. Every tunnel authenticates both ends: the client checks the host's SSH key against the endpoint ID in the host's record, and the host accepts only a key whose record it holds, proven by a signature with that key's private half, which never leaves its device. SSH then encrypts and authenticates every byte both ways, so an outsider on the path, the relay included, can't read, alter, replay, or inject traffic, and can't pose as either device. Each direction between two hosts is its own tunnel, authenticated the same way.
 - **Streams.** The first SSH channel is a control stream (`ClientHello`, then `HostReply`: an access token, or why not); every later channel carries one TCP connection to the host's local server, spliced byte for byte.
 
@@ -40,7 +40,7 @@ flowchart LR
 Add the package:
 
 ```swift
-.package(url: "https://github.com/bunchjesse/device-tunnel.git", from: "0.1.0"),
+.package(url: "https://github.com/bunchjesse/device-tunnel.git", from: "0.3.0"),
 ```
 
 ### Configuration
@@ -52,7 +52,8 @@ let configuration = RemoteAccessConfiguration(
     keychainServicePrefix: "com.example.app",          // also the relay namespace
     keychainAccessGroup: "TEAMID.com.example.app",     // shared by the app's variants
     protocolName: "example/1",                         // SSH user name; never changes
-    serviceType: "_example._tcp"                       // must be in NSBonjourServices
+    serviceType: "_example._tcp",                      // must be in NSBonjourServices
+    localInstance: nil                                 // optional suffix to isolate debug instances
 )
 ```
 

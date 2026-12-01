@@ -1,10 +1,36 @@
 import Foundation
 
 /// The platform a device runs.
-public enum DevicePlatform: String, Codable, Sendable, CaseIterable {
+public enum DevicePlatform: Hashable, Sendable, Codable {
+    /// macOS.
     case macOS
+    /// iOS or iPadOS.
     case iOS
+    /// visionOS.
     case visionOS
+    /// A platform introduced by a newer build, preserved instead of dropping
+    /// the device's record.
+    case other(String)
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "macOS": self = .macOS
+        case "iOS": self = .iOS
+        case "visionOS": self = .visionOS
+        default: self = .other(raw)
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .macOS: try container.encode("macOS")
+        case .iOS: try container.encode("iOS")
+        case .visionOS: try container.encode("visionOS")
+        case .other(let raw): try container.encode(raw)
+        }
+    }
 }
 
 /// One device on the account, as published in the synchronized registry.

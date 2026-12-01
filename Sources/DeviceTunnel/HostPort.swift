@@ -54,9 +54,13 @@ struct HostPort: Sendable, Hashable, CustomStringConvertible {
 }
 
 extension Data {
+    /// Lowercase ASCII hex digits, indexed by nibble.
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     /// Decodes an even-length hexadecimal string, or returns nil.
     init?(hexEncoded string: String) {
-        guard string.count.isMultiple(of: 2) else { return nil }
+        // `UInt8(_:radix:)` alone accepts a leading sign like "+f".
+        guard string.count.isMultiple(of: 2), string.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         var bytes = [UInt8]()
         bytes.reserveCapacity(string.count / 2)
         var index = string.startIndex
@@ -71,6 +75,12 @@ extension Data {
 
     /// Lowercase hexadecimal encoding, two digits per byte.
     var hexEncoded: String {
-        map { String(format: "%02x", $0) }.joined()
+        var encoded = [UInt8]()
+        encoded.reserveCapacity(count * 2)
+        for byte in self {
+            encoded.append(Self.hexDigits[Int(byte >> 4)])
+            encoded.append(Self.hexDigits[Int(byte & 0x0f)])
+        }
+        return String(decoding: encoded, as: UTF8.self)
     }
 }

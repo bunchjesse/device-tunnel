@@ -258,6 +258,11 @@ final class LoopbackListener: Sendable {
             if !wasStarting {
                 onFailure(error.localizedDescription)
             }
+        case .cancelled:
+            startup.withLock { continuation in
+                continuation?.resume(throwing: CancellationError())
+                continuation = nil
+            }
         default:
             break
         }

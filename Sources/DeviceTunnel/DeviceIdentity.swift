@@ -10,7 +10,7 @@ import Foundation
 /// other devices find in its registry record.
 public struct DeviceIdentity: Sendable {
     /// The 32-byte Ed25519 private key seed.
-    public let secretKey: Data
+    let secretKey: Data
 
     /// Lowercase hex encoding of the public key — the endpoint ID.
     public let endpointID: String
@@ -25,7 +25,7 @@ public struct DeviceIdentity: Sendable {
     private static let account = "secret-key"
 
     /// Wraps an existing Ed25519 seed.
-    public init(secretKey: Data) throws {
+    init(secretKey: Data) throws {
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: secretKey)
         self.secretKey = secretKey
         self.endpointID = key.publicKey.rawRepresentation.hexEncoded
@@ -47,7 +47,22 @@ public struct DeviceIdentity: Sendable {
             return try DeviceIdentity(secretKey: existing)
         }
         let generated = Curve25519.Signing.PrivateKey().rawRepresentation
-        try store.write(generated, service: service, account: account, synchronized: false)
-        return try DeviceIdentity(secretKey: generated)
+        let stored = try store.createIfAbsent(generated, service: service, account: account, synchronized: false)
+        return try DeviceIdentity(secretKey: stored)
+    }
+
+    /// Runs ``loadOrCreate(store:configuration:)`` off Swift's cooperative
+    /// thread pool so blocking Keychain I/O never stalls actors.
+    public static func loadOrCreateAsync(
+        store: any KeychainStoring,
+        configuration: RemoteAccessConfiguration
+    ) async throws -> DeviceIdentity {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result {
+                    try loadOrCreate(store: store, configuration: configuration)
+                })
+            }
+        }
     }
 }

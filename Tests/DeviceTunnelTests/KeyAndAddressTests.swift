@@ -141,8 +141,15 @@ struct SSHKeysTests {
         #expect(try SSHKeys.privateKey(for: identity).publicKey == key)
     }
 
-    /// Strings that aren't 32-byte hex keys are rejected.
-    @Test(arguments: ["", "abc", String(repeating: "zz", count: 32), String(repeating: "ab", count: 31)])
+    /// Strings that aren't 32-byte canonical lowercase hex keys are rejected.
+    @Test(arguments: [
+        "",
+        "abc",
+        String(repeating: "zz", count: 32),
+        String(repeating: "ab", count: 31),
+        String(repeating: "AB", count: 32),
+        "+f" + String(repeating: "ab", count: 31),
+    ])
     func malformedEndpointIDsAreRejected(endpointID: String) {
         #expect(throws: RemoteAccessError.self) {
             _ = try SSHKeys.publicKey(endpointID: endpointID)

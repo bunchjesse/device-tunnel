@@ -200,12 +200,12 @@ public actor RemoteHostLink {
     /// registry, or someone flipped a switch. A link kept out by the circle
     /// checks again now, and a connected one disconnects if this device or
     /// the host has left it, or if the circle can't be read.
-    public func circleChanged() {
+    public func circleChanged() async {
         guard loopTask != nil else { return }
         if connection != nil {
             let admitted: Bool
             do {
-                admitted = try admittedByCircle()
+                admitted = try await admittedByCircle()
             } catch {
                 RemoteLog.link.error("Couldn't read the circle: \(error.localizedDescription, privacy: .public)")
                 admitted = false
@@ -216,14 +216,20 @@ public actor RemoteHostLink {
             return
         }
         if case .excluded = state {
-            retryWait?.cancel()
+            if let retryWait {
+                retryWait.cancel()
+            } else {
+                // The attempt is still entering `.excluded` before starting
+                // `pause`; wake immediately once it finishes.
+                retryImmediately = true
+            }
         }
     }
 
     /// Whether this device and the host are both switched on in the
     /// circle, as this device's Keychain holds it.
-    private func admittedByCircle() throws -> Bool {
-        try circle.includes(transport.localEndpointID) && circle.includes(hostEndpointID)
+    private func admittedByCircle() async throws -> Bool {
+        try await circle.checkAllowed(host: hostEndpointID, device: transport.localEndpointID)
     }
 
     /// Adopts the host's latest registry record. Callable from anywhere
@@ -345,7 +351,7 @@ public actor RemoteHostLink {
     private func attempt(backoff: Duration, generation: Int) async -> Outcome {
         let host = latestHost.withLock { $0 }
         do {
-            guard try admittedByCircle() else {
+            guard try await admittedByCircle() else {
                 await setState(.excluded(hostName: host.name), generation: generation)
                 return .retry(after: Self.excludedRetry, resetBackoff: true)
             }
@@ -392,6 +398,24 @@ public actor RemoteHostLink {
 
         switch reply {
         case .approved(let token, _):
+            // Re-check the circle after the dial + handshake: a switch may
+            // have flipped while we were dialing.
+            do {
+                guard try await admittedByCircle() else {
+                    connection.close(reason: "excluded")
+                    await setState(.excluded(hostName: latestHost.withLock { $0.name }), generation: generation)
+                    return .retry(after: Self.excludedRetry, resetBackoff: true)
+                }
+            } catch {
+                connection.close(reason: "couldn't read circle")
+                RemoteLog.link.error("Couldn't read the circle: \(error.localizedDescription, privacy: .public)")
+                await setState(.unavailable(reason: "This device couldn't read its device list."), generation: generation)
+                return .retry(after: backoff, resetBackoff: false)
+            }
+            guard generation == self.generation else {
+                connection.close(reason: "link stopped")
+                return .stop
+            }
             try? await control.finish()
             return await serve(connection, token: token, backoff: backoff, generation: generation)
         case .excluded(let hostName):
@@ -405,13 +429,16 @@ public actor RemoteHostLink {
         case .unsupportedProtocol:
             connection.close(reason: "unsupported protocol")
             await setState(.unavailable(reason: Self.updateBothDevices), generation: generation)
-            return .stop
+            return .retry(after: Self.excludedRetry, resetBackoff: true)
         case .unavailable(let reason):
             connection.close(reason: "unavailable")
             await setState(.unavailable(reason: reason), generation: generation)
             return .retry(after: backoff, resetBackoff: false)
         }
     }
+
+    /// A tunnel that stays open at least this long resets reconnect backoff.
+    private static let stableConnection: Duration = .seconds(30)
 
     /// Publishes an approved tunnel on a freshly bound loopback listener,
     /// then serves it, and any direct tunnel that replaces it, until the
@@ -438,6 +465,7 @@ public actor RemoteHostLink {
         listenerID = bound.id
         listenerPort = bound.port
         retryImmediately = false
+        let connectedAt = ContinuousClock.now
         await adopt(connection, token: token, generation: generation)
 
         var current = connection
@@ -454,7 +482,8 @@ public actor RemoteHostLink {
             self.connection = nil
             connectionID = nil
             await setState(.unreachable(reason: "The connection was lost."), generation: generation)
-            return .retry(after: .seconds(1), resetBackoff: true)
+            let wasStable = ContinuousClock.now - connectedAt >= Self.stableConnection
+            return .retry(after: wasStable ? Self.initialBackoff : backoff, resetBackoff: wasStable)
         }
     }
 
@@ -513,6 +542,7 @@ public actor RemoteHostLink {
     /// host approves it while the relayed tunnel `relayedID` is still the
     /// one in use. Returns whether it did.
     private func probeDirectRoute(replacing relayedID: UUID, generation: Int) async -> Bool {
+        guard (try? await admittedByCircle()) == true else { return false }
         let host = latestHost.withLock { $0 }
         dialedRoutes = Routes(host)
         let transport = transport
@@ -548,7 +578,11 @@ public actor RemoteHostLink {
         // The host closes the relayed tunnel as soon as it approves this one,
         // so the relayed tunnel may already be gone; it's still the one in use
         // until this adopts its replacement.
-        guard case .approved(let token, _) = reply, generation == self.generation, connectionID == relayedID else {
+        guard case .approved(let token, _) = reply,
+              generation == self.generation,
+              connectionID == relayedID,
+              (try? await admittedByCircle()) == true
+        else {
             direct.close(reason: "not approved")
             return false
         }

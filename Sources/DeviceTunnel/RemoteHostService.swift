@@ -203,9 +203,13 @@ public actor RemoteHostService {
         let circle = environment.circle
         let stillAllowed: Set<String>
         do {
-            stillAllowed = try circle.includes(transport.localEndpointID)
-                ? Set(try connected.filter { try circle.member($0) != nil })
-                : []
+            let snapshot = try await circle.readSnapshot()
+            if snapshot.includes(transport.localEndpointID) {
+                let listed = Set(snapshot.records.map(\.endpointID))
+                stillAllowed = connected.filter { listed.contains($0) && snapshot.includes($0) }
+            } else {
+                stillAllowed = []
+            }
         } catch {
             RemoteLog.host.error("Keychain read failed while checking the circle: \(error.localizedDescription, privacy: .public)")
             stillAllowed = []
@@ -275,6 +279,7 @@ public actor RemoteHostService {
             try await control.finish()
         } catch {
             connection.close(reason: "handshake failed")
+            await environment.revokeToken(endpointID)
             return
         }
 
@@ -295,7 +300,7 @@ public actor RemoteHostService {
         // being authorized couldn't see it, and may have revoked the token
         // before it was issued. With the tunnel registered, any later one
         // will close it; re-checking covers the earlier ones.
-        guard isInCircle(endpointID), await environment.isAcceptingConnections() else {
+        guard await isInCircle(endpointID), await environment.isAcceptingConnections() else {
             tunnels[tunnelID] = nil
             connection.close(reason: "access revoked")
             await environment.revokeToken(endpointID)
@@ -314,9 +319,14 @@ public actor RemoteHostService {
 
     /// Whether `endpointID` and this host are both in the circle. False on
     /// a Keychain error.
-    private func isInCircle(_ endpointID: String) -> Bool {
+    private func isInCircle(_ endpointID: String) async -> Bool {
         let circle = environment.circle
-        return (try? circle.includes(transport.localEndpointID) && circle.member(endpointID) != nil) == true
+        do {
+            guard try await circle.checkIncluded(transport.localEndpointID) else { return false }
+            return try await circle.checkMember(endpointID) != nil
+        } catch {
+            return false
+        }
     }
 
     /// Decides what a hello earns: a token when the device and this host
@@ -339,11 +349,11 @@ public actor RemoteHostService {
         let circle = environment.circle
         let record: DeviceRecord
         do {
-            guard let found = try circle.registry.record(for: endpointID) else {
+            guard let found = try await circle.checkRecord(for: endpointID) else {
                 RemoteLog.host.info("Refusing \(endpointID.prefix(12), privacy: .public): not in the registry")
                 return await refuse(.unknownDevice)
             }
-            guard try circle.includes(transport.localEndpointID), try circle.includes(endpointID) else {
+            guard try await circle.checkAllowed(host: transport.localEndpointID, device: endpointID) else {
                 RemoteLog.host.info("Refusing \(found.name, privacy: .public): it or this host is switched off")
                 return await refuse(.excluded(hostName: hostName))
             }
@@ -364,6 +374,10 @@ public actor RemoteHostService {
         await environment.connectionsChanged(devices)
     }
 
+    /// Maximum concurrent forwarded TCP streams per tunnel, keeping one device
+    /// from exhausting the local server's file descriptors.
+    private static let maxConcurrentStreamsPerTunnel = 256
+
     /// Splices every stream the peer `endpointID` opens to a fresh TCP
     /// connection to the local server, until the tunnel closes, recording
     /// each connection's local port in `tunneledStreams` while it's open.
@@ -373,9 +387,21 @@ public actor RemoteHostService {
         localPort: @escaping @Sendable () async -> UInt16?,
         tunneledStreams: TunneledStreams
     ) async {
+        let activeStreams = Mutex(0)
         await withDiscardingTaskGroup { group in
             while let stream = try? await connection.acceptStream() {
+                let admitted = activeStreams.withLock { count -> Bool in
+                    guard count < maxConcurrentStreamsPerTunnel else { return false }
+                    count += 1
+                    return true
+                }
+                guard admitted else {
+                    RemoteLog.host.warning("Dropped a stream from \(endpointID.prefix(12), privacy: .public): stream limit reached")
+                    await stream.abort()
+                    continue
+                }
                 group.addTask {
+                    defer { activeStreams.withLock { $0 -= 1 } }
                     guard let port = await localPort() else {
                         RemoteLog.host.debug("Dropped a stream: the local server isn't running")
                         await stream.abort()

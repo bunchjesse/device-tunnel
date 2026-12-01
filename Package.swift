@@ -15,7 +15,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
         .package(url: "https://github.com/apple/swift-nio-ssh.git", .upToNextMinor(from: "0.15.0")),
         .package(url: "https://github.com/apple/swift-nio-transport-services.git", from: "1.26.0"),
-        .package(url: "https://github.com/bunchjesse/rendezvous-relay.git", from: "0.1.1"),
+        .package(url: "https://github.com/bunchjesse/rendezvous-relay.git", from: "0.1.3"),
     ],
     targets: [
         .target(

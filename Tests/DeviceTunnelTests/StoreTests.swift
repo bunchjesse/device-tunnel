@@ -237,6 +237,47 @@ struct CircleOfTrustTests {
         try circle.registry.publish(record)
         #expect(try circle.member("a") == nil)
     }
+
+    /// Records published by a future platform decode with `.other` instead of
+    /// disappearing from the registry.
+    @Test func unknownPlatformPreservesRecord() throws {
+        let store = InMemoryKeychainStore()
+        let configuration = makeConfiguration()
+        let registry = DeviceRegistry(store: store, configuration: configuration)
+        let record = DeviceRecord(
+            endpointID: "tv-1",
+            gateKey: Data(repeating: 7, count: 32),
+            name: "Living Room",
+            platform: .other("tvOS"),
+            canHost: false,
+            directAddresses: []
+        )
+        try registry.publish(record)
+
+        let decoded = try #require(try registry.record(for: "tv-1"))
+        #expect(decoded.platform == .other("tvOS"))
+    }
+
+    /// `CircleOfTrust`'s async API reads records and exclusions in one
+    /// consistent snapshot and serializes rapid switch updates in order.
+    @Test func asyncSnapshotAndSerializedSwitchWrites() async throws {
+        let circle = CircleOfTrust(store: InMemoryKeychainStore(), configuration: makeConfiguration())
+        try await circle.publish(makeRecord(endpointID: "host"))
+        try await circle.publish(makeRecord(endpointID: "phone"))
+        try await circle.updateIncluded(false, endpointID: "phone")
+
+        let snapshot = try await circle.readSnapshot()
+        #expect(snapshot.isListed("host"))
+        #expect(snapshot.isListed("phone"))
+        #expect(snapshot.includes("host"))
+        #expect(!snapshot.includes("phone"))
+        #expect(!snapshot.allows(host: "host", device: "phone"))
+        #expect(snapshot.otherRecords(excluding: "host").map(\.endpointID) == ["phone"])
+
+        try await circle.updateIncluded(true, endpointID: "phone")
+        let updated = try await circle.readSnapshot()
+        #expect(updated.allows(host: "host", device: "phone"))
+    }
 }
 
 extension JSONEncoder {

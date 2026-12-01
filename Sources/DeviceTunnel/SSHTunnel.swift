@@ -19,7 +19,7 @@ enum SSHKeys {
 
     /// The SSH public key an endpoint ID names.
     static func publicKey(endpointID: String) throws -> NIOSSHPublicKey {
-        guard let raw = Data(hexEncoded: endpointID), raw.count == 32 else {
+        guard endpointID == endpointID.lowercased(), let raw = Data(hexEncoded: endpointID), raw.count == 32 else {
             throw RemoteAccessError.protocolViolation("malformed endpoint ID")
         }
         var blob = Data()
