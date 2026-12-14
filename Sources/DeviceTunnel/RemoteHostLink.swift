@@ -74,6 +74,12 @@ public actor RemoteHostLink {
     static let directProbeInterval: Duration = .seconds(30)
     /// How long one dial, every route raced, may take to produce a tunnel.
     static let dialTimeout: Duration = .seconds(20)
+    /// How long opening a forwarded stream may wait with no inbound traffic
+    /// from the peer before treating the tunnel as dead and closing it.
+    static let streamOpenIdleTimeout: Duration = .seconds(10)
+    /// Overall cap on opening a forwarded stream while inbound traffic is
+    /// still arriving on a congested tunnel.
+    static let streamOpenMaxDuration: Duration = .seconds(60)
     /// What ``State/unavailable(reason:)`` says when the two devices'
     /// versions can't talk to each other.
     static let updateBothDevices = "Update the app on both devices to connect."
@@ -123,6 +129,11 @@ public actor RemoteHostLink {
     private var probeImmediately = false
     /// The devices this link may connect between.
     private let circle: CircleOfTrust
+    /// How long `openStream` tolerates silence from the peer before closing
+    /// the tunnel.
+    private let streamOpenIdleTimeout: Duration
+    /// Overall cap on `openStream` while the tunnel is still receiving data.
+    private let streamOpenMaxDuration: Duration
 
     /// A host record's routes, as far as redialing cares.
     private struct Routes: Equatable {
@@ -153,6 +164,8 @@ public actor RemoteHostLink {
         transport: any TunnelTransport,
         host: DeviceRecord,
         circle: CircleOfTrust,
+        streamOpenIdleTimeout: Duration = RemoteHostLink.streamOpenIdleTimeout,
+        streamOpenMaxDuration: Duration = RemoteHostLink.streamOpenMaxDuration,
         onStateChange: @escaping @Sendable (State) async -> Void
     ) {
         self.transport = transport
@@ -160,6 +173,8 @@ public actor RemoteHostLink {
         self.hostEndpointID = host.endpointID
         self.dialedRoutes = Routes(host)
         self.circle = circle
+        self.streamOpenIdleTimeout = streamOpenIdleTimeout
+        self.streamOpenMaxDuration = streamOpenMaxDuration
         self.onStateChange = onStateChange
     }
 
@@ -716,7 +731,12 @@ public actor RemoteHostLink {
             await tcp.abort()
             return
         }
-        await Self.splice(tcp, through: connection)
+        await Self.splice(
+            tcp,
+            through: connection,
+            idleTimeout: streamOpenIdleTimeout,
+            maxDuration: streamOpenMaxDuration
+        )
     }
 
     /// The open tunnel, waiting briefly for one while the link reconnects so
@@ -729,20 +749,39 @@ public actor RemoteHostLink {
         return connection
     }
 
-    /// Opens a stream on `connection` and splices `tcp` to it. Opening is
-    /// bounded to 10 seconds, and a timeout closes the tunnel, so one that
-    /// looks open but died underneath fails fast instead of hanging requests.
-    private nonisolated static func splice(_ tcp: TCPStream, through connection: any TunnelConnection) async {
+    /// Opens a stream on `connection` and splices `tcp` to it.
+    ///
+    /// If `idleTimeout` passes with no inbound bytes from the peer, the tunnel
+    /// looks open but died underneath — close it so requests fail fast instead
+    /// of hanging. If inbound traffic keeps arriving (for example a bulk
+    /// response draining over a slow link), keep waiting up to `maxDuration`;
+    /// hitting `maxDuration` while traffic is still flowing aborts only this
+    /// stream so the live tunnel isn't torn down.
+    private nonisolated static func splice(
+        _ tcp: TCPStream,
+        through connection: any TunnelConnection,
+        idleTimeout: Duration,
+        maxDuration: Duration
+    ) async {
         do {
-            let stream = try await withTimeout(.seconds(10), discardingLateResult: abandon) {
+            let stream = try await withIdleTimeout(
+                idle: idleTimeout,
+                maximum: maxDuration,
+                lastActivity: { connection.lastInboundActivity },
+                discardingLateResult: abandon
+            ) {
                 try await connection.openStream()
             }
             await StreamSplice.run(tcp, stream)
+        } catch IdleTimeoutError.idle {
+            RemoteLog.link.error("Couldn't open a stream: tunnel went silent")
+            connection.close(reason: "stream open timed out")
+            await tcp.abort()
+        } catch IdleTimeoutError.exceededMaxDuration {
+            RemoteLog.link.error("Couldn't open a stream: timed out while tunnel was busy")
+            await tcp.abort()
         } catch {
             RemoteLog.link.error("Couldn't open a stream: \(error.localizedDescription, privacy: .public)")
-            if case RemoteAccessError.timedOut = error {
-                connection.close(reason: "stream open timed out")
-            }
             await tcp.abort()
         }
     }

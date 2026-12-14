@@ -85,7 +85,9 @@ extension ByteStream {
 
 /// Joins two byte streams, copying each one's input to the other's output.
 enum StreamSplice {
-    static let chunkSize = 64 * 1024
+    /// Matches the 32 KiB SSH channel packet size so one splice write produces
+    /// one packet and concurrent streams can interleave at frame boundaries.
+    static let chunkSize = 32 * 1024
 
     /// Copies in both directions until both finish, forwarding each
     /// half-close as it happens. A failure in either direction aborts both.
@@ -154,6 +156,64 @@ func withTimeout<T: Sendable>(
             Task {
                 guard (try? await Task.sleep(for: duration)) != nil else { return }
                 race.settle(with: .failure(RemoteAccessError.timedOut))
+            },
+        ]
+    }
+}
+
+/// Why an activity-bounded wait timed out.
+enum IdleTimeoutError: Error, Equatable {
+    /// No activity arrived for `idleTimeout`, indicating a silent or dead peer.
+    case idle
+    /// Activity kept arriving, but the overall deadline elapsed.
+    case exceededMaxDuration
+}
+
+/// Runs `operation`, failing with ``IdleTimeoutError/idle`` if `idleTimeout`
+/// passes with no update to `lastActivity`, or with
+/// ``IdleTimeoutError/exceededMaxDuration`` if `maxDuration` passes overall.
+///
+/// Like ``withTimeout(_:discardingLateResult:operation:)``, this returns as
+/// soon as a deadline passes even when `operation` ignores cancellation,
+/// handing any late result to `discard`.
+func withIdleTimeout<T: Sendable>(
+    idle idleTimeout: Duration,
+    maximum maxDuration: Duration,
+    lastActivity: @escaping @Sendable () -> ContinuousClock.Instant,
+    discardingLateResult discard: @escaping @Sendable (T) -> Void = { _ in },
+    operation: @escaping @Sendable () async throws -> T
+) async throws -> T {
+    let race = RaceOutcome<T>()
+    let started = ContinuousClock.now
+    let hardDeadline = started + maxDuration
+    return try await race.run {
+        [
+            Task {
+                do {
+                    let value = try await operation()
+                    if !race.settle(with: .success(value)) {
+                        discard(value)
+                    }
+                } catch {
+                    race.settle(with: .failure(error))
+                }
+            },
+            Task {
+                while !Task.isCancelled {
+                    let now = ContinuousClock.now
+                    let lastProgress = max(started, lastActivity())
+                    let idleDeadline = lastProgress + idleTimeout
+                    if now >= idleDeadline {
+                        race.settle(with: .failure(IdleTimeoutError.idle))
+                        return
+                    }
+                    if now >= hardDeadline {
+                        race.settle(with: .failure(IdleTimeoutError.exceededMaxDuration))
+                        return
+                    }
+                    let nextWake = min(idleDeadline, hardDeadline)
+                    guard (try? await Task.sleep(for: nextWake - now)) != nil else { return }
+                }
             },
         ]
     }

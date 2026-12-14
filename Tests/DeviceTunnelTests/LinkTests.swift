@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import DeviceTunnel
 
@@ -288,4 +289,147 @@ struct LinkTests {
         #expect(await transport.dials.records.count == 1)
         await link.stop()
     }
+
+    /// Opening a forwarded stream over a silent tunnel hits the idle timeout
+    /// and closes the tunnel so the link reconnects cleanly.
+    @Test func silentStreamOpenClosesTheTunnel() async throws {
+        let recorder = StateRecorder()
+        let connection = SlowStreamOpenConnection(delay: .seconds(5), keepActive: false)
+        let transport = ScriptedTransport { _ in connection }
+        let circle = CircleOfTrust(store: InMemoryKeychainStore(), configuration: makeConfiguration())
+        let link = RemoteHostLink(
+            transport: transport,
+            host: oldHost,
+            circle: circle,
+            streamOpenIdleTimeout: .milliseconds(150),
+            streamOpenMaxDuration: .seconds(3)
+        ) { state in
+            await recorder.record(state)
+        }
+        await link.start()
+        let port = try #require(await recorder.first { $0.connectedPort != nil }.connectedPort)
+
+        let tcp = try await TCPStream.connectToLoopback(port: port)
+        try await waitUntil(timeout: .seconds(2)) { connection.isClosed }
+        await tcp.abort()
+        await link.stop()
+    }
+
+    /// Opening a forwarded stream while inbound bytes keep arriving on a busy
+    /// tunnel does not close the tunnel when the wait exceeds the idle timeout;
+    /// the stream opens once the peer confirms it.
+    @Test func activeTrafficPreventsStreamOpenFromClosingTunnel() async throws {
+        let recorder = StateRecorder()
+        let connection = SlowStreamOpenConnection(delay: .milliseconds(350), keepActive: true)
+        let transport = ScriptedTransport { _ in connection }
+        let circle = CircleOfTrust(store: InMemoryKeychainStore(), configuration: makeConfiguration())
+        let link = RemoteHostLink(
+            transport: transport,
+            host: oldHost,
+            circle: circle,
+            streamOpenIdleTimeout: .milliseconds(120),
+            streamOpenMaxDuration: .seconds(3)
+        ) { state in
+            await recorder.record(state)
+        }
+        await link.start()
+        let port = try #require(await recorder.first { $0.connectedPort != nil }.connectedPort)
+
+        let reply = try await echo("hello", throughPort: port)
+        #expect(reply == "hello")
+        #expect(!connection.isClosed)
+        await link.stop()
+    }
+
+    /// Hitting the overall cap while inbound traffic is still flowing fails
+    /// only that single stream without closing the live tunnel.
+    @Test func busyTunnelMaxDurationFailsOnlyThatStream() async throws {
+        let recorder = StateRecorder()
+        let connection = SlowStreamOpenConnection(delay: .seconds(5), keepActive: true)
+        let transport = ScriptedTransport { _ in connection }
+        let circle = CircleOfTrust(store: InMemoryKeychainStore(), configuration: makeConfiguration())
+        let link = RemoteHostLink(
+            transport: transport,
+            host: oldHost,
+            circle: circle,
+            streamOpenIdleTimeout: .milliseconds(120),
+            streamOpenMaxDuration: .milliseconds(250)
+        ) { state in
+            await recorder.record(state)
+        }
+        await link.start()
+        let port = try #require(await recorder.first { $0.connectedPort != nil }.connectedPort)
+
+        let tcp = try await TCPStream.connectToLoopback(port: port)
+        // Once the max duration fires, the link aborts this TCP leg while
+        // keeping the underlying tunnel open.
+        _ = try? await withTimeout(.seconds(2)) { try await tcp.read(upTo: 16) }
+        #expect(!connection.isClosed)
+        await tcp.abort()
+        await link.stop()
+    }
+}
+
+/// A scripted connection whose handshake answers immediately, while subsequent
+/// forwarded `openStream()` calls wait for `delay` — optionally ticking
+/// inbound activity to simulate a busy, congested tunnel.
+private final class SlowStreamOpenConnection: TunnelConnection {
+    /// Endpoint ID reported for the fake host.
+    let remoteEndpointID = "fake-host"
+    /// Connection path reported for the fake host.
+    let path: ConnectionPath = .direct
+    /// How long each forwarded `openStream()` call waits before returning.
+    private let delay: Duration
+    /// Whether inbound activity ticks periodically while `openStream()` waits.
+    private let keepActive: Bool
+    /// Backing lifetime and activity tracker for this connection.
+    private let lifetime = FakeConnection()
+    /// Number of streams opened so far (the first is the handshake control stream).
+    private let openedCount = Mutex(0)
+
+    /// Creates a connection whose forwarded stream opens wait `delay`,
+    /// advancing inbound activity while waiting when `keepActive` is true.
+    init(delay: Duration, keepActive: Bool) {
+        self.delay = delay
+        self.keepActive = keepActive
+    }
+
+    /// Whether the link closed this connection.
+    var isClosed: Bool { lifetime.isClosed }
+    /// When inbound activity was last recorded on this connection.
+    var lastInboundActivity: ContinuousClock.Instant { lifetime.lastInboundActivity }
+
+    func openStream() async throws -> any ByteStream {
+        let index = openedCount.withLock { count -> Int in
+            count += 1
+            return count
+        }
+        if index == 1 {
+            // Handshake control stream answers immediately.
+            let (linkEnd, hostEnd) = MemoryByteStream.pipe()
+            Task {
+                _ = try? await FrameCodec.read(ClientHello.self, from: hostEnd)
+                try? await FrameCodec.write(HostReply.approved(token: "t", hostName: "Studio"), to: hostEnd)
+                try? await hostEnd.finish()
+            }
+            return linkEnd
+        }
+
+        let ticker: Task<Void, Never>? = keepActive ? Task {
+            while !Task.isCancelled && !lifetime.isClosed {
+                lifetime.activity.recordInbound()
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+        } : nil
+        defer { ticker?.cancel() }
+
+        try await Task.sleep(for: delay)
+        let (linkEnd, hostEnd) = MemoryByteStream.pipe()
+        Task { await echoUntilFinished(hostEnd) }
+        return linkEnd
+    }
+
+    func acceptStream() async throws -> any ByteStream { throw RemoteAccessError.unexpectedEndOfStream }
+    func close(reason: String) { lifetime.close(reason: reason) }
+    func waitUntilClosed() async { await lifetime.waitUntilClosed() }
 }

@@ -144,3 +144,22 @@ struct DialFailureTests {
         #expect(dialFailure(waitingOn: .posix(.ENETDOWN), unsatisfiedReason: .notAvailable) as? NWError == .posix(.ENETDOWN))
     }
 }
+
+/// Tests for ``InboundActivityHandler`` recording inbound TCP reads.
+struct InboundActivityHandlerTests {
+    /// Receiving inbound bytes updates the tunnel's last-inbound timestamp and
+    /// forwards the buffer unchanged to downstream handlers.
+    @Test func inboundBytesAdvanceActivityAndPassThrough() throws {
+        let initial = ContinuousClock.now - .seconds(30)
+        let activity = TunnelActivity(initial: initial)
+        let channel = EmbeddedChannel()
+        try channel.pipeline.syncOperations.addHandler(InboundActivityHandler(activity: activity))
+
+        let payload = ByteBuffer(string: "hello")
+        try channel.writeInbound(payload)
+
+        #expect(activity.lastInbound > initial)
+        let forwarded: ByteBuffer? = try channel.readInbound()
+        #expect(forwarded == payload)
+    }
+}

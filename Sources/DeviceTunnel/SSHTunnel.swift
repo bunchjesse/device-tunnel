@@ -52,14 +52,21 @@ enum SSHPipeline {
     /// Most streams a peer may have opened that the host hasn't taken yet.
     static let maxQueuedStreams = 64
 
+    /// Maximum SSH channel data payload size (RFC 4253 §6.1 minimum). Keeping
+    /// frames at 32 KiB lets control frames interleave promptly behind bulk
+    /// transfers on congested links.
+    static let maximumPacketSize = 32 * 1024
+
     /// Adds the client side of SSH to `channel`, trusting only the host key
     /// `hostEndpointID` names. The returned future succeeds once both sides
-    /// are authenticated. Must be called on the channel's event loop.
+    /// are authenticated; `activity` records when inbound bytes arrive on
+    /// `channel`. Must be called on the channel's event loop.
     static func addClient(
         to channel: any Channel,
         key: NIOSSHPrivateKey,
         hostEndpointID: String,
-        username: String
+        username: String,
+        activity: TunnelActivity
     ) throws -> EventLoopFuture<Void> {
         let authenticated = channel.eventLoop.makePromise(of: Void.self)
         let watcher = AuthenticationWatcher(promise: authenticated, succeedsOnAuthEvent: true)
@@ -69,25 +76,29 @@ enum SSHPipeline {
             expectedHostKey: try SSHKeys.publicKey(endpointID: hostEndpointID),
             watcher: watcher
         )
+        var configuration = SSHClientConfiguration(userAuthDelegate: authenticator, serverAuthDelegate: authenticator)
+        configuration.maximumPacketSize = maximumPacketSize
         let handler = NIOSSHHandler(
-            role: .client(SSHClientConfiguration(userAuthDelegate: authenticator, serverAuthDelegate: authenticator)),
+            role: .client(configuration),
             allocator: channel.allocator,
             inboundChildChannelInitializer: nil
         )
-        try channel.pipeline.syncOperations.addHandlers([handler, watcher])
+        try channel.pipeline.syncOperations.addHandlers([InboundActivityHandler(activity: activity), handler, watcher])
         return authenticated.futureResult
     }
 
     /// Adds the server side of SSH to `channel`, presenting `hostKey` and
     /// accepting only keys `admits` approves. Streams the client opens go to
-    /// `streams`. The returned future carries the client's endpoint ID once
+    /// `streams`, and `activity` records when inbound bytes arrive on
+    /// `channel`. The returned future carries the client's endpoint ID once
     /// it has authenticated. Must be called on the channel's event loop.
     static func addServer(
         to channel: any Channel,
         hostKey: NIOSSHPrivateKey,
         username: String,
         admits: @escaping @Sendable (_ endpointID: String) -> Bool,
-        streams: AsyncInbox<ChannelByteStream>
+        streams: AsyncInbox<ChannelByteStream>,
+        activity: TunnelActivity
     ) throws -> EventLoopFuture<String> {
         let authenticated = channel.eventLoop.makePromise(of: Void.self)
         let watcher = AuthenticationWatcher(promise: authenticated, succeedsOnAuthEvent: false)
@@ -98,6 +109,7 @@ enum SSHPipeline {
         )
         var configuration = SSHServerConfiguration(hostKeys: [hostKey], userAuthDelegate: authenticator)
         configuration.maxAuthAttempts = 4
+        configuration.maximumPacketSize = maximumPacketSize
         let handler = NIOSSHHandler(
             role: .server(configuration),
             allocator: channel.allocator,
@@ -112,7 +124,7 @@ enum SSHPipeline {
                 }
             }
         )
-        try channel.pipeline.syncOperations.addHandlers([handler, watcher])
+        try channel.pipeline.syncOperations.addHandlers([InboundActivityHandler(activity: activity), handler, watcher])
         channel.closeFuture.whenComplete { _ in streams.finish() }
         return authenticated.futureResult.flatMapThrowing {
             guard let endpointID = authenticator.authenticatedEndpointID else {
@@ -320,6 +332,50 @@ private final class AuthenticationWatcher: ChannelInboundHandler {
     }
 }
 
+/// Records when inbound bytes last arrived on a tunnel's underlying TCP
+/// channel so callers can tell a live, congested tunnel from a silent one.
+final class TunnelActivity: Sendable {
+    /// Lock-protected timestamp of the most recent inbound read.
+    private let latest: Mutex<ContinuousClock.Instant>
+
+    /// Creates a tracker seeded with `initial` (now by default).
+    init(initial: ContinuousClock.Instant = .now) {
+        latest = Mutex(initial)
+    }
+
+    /// When inbound bytes were last observed.
+    var lastInbound: ContinuousClock.Instant {
+        latest.withLock { $0 }
+    }
+
+    /// Marks inbound bytes as received at `now`.
+    func recordInbound(at now: ContinuousClock.Instant = .now) {
+        latest.withLock { $0 = now }
+    }
+}
+
+/// Sits ahead of `NIOSSHHandler` on a tunnel's parent channel and updates
+/// ``TunnelActivity`` whenever bytes arrive from the network.
+final class InboundActivityHandler: ChannelInboundHandler, Sendable {
+    /// Raw bytes received from the socket transport.
+    typealias InboundIn = ByteBuffer
+    /// Raw bytes forwarded unchanged to `NIOSSHHandler`.
+    typealias InboundOut = ByteBuffer
+
+    /// Shared timestamp tracker updated on every inbound read.
+    private let activity: TunnelActivity
+
+    /// Creates a handler that records inbound reads into `activity`.
+    init(activity: TunnelActivity) {
+        self.activity = activity
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        activity.recordInbound()
+        context.fireChannelRead(data)
+    }
+}
+
 /// An authenticated SSH connection to another device.
 struct SSHTunnelConnection: TunnelConnection {
     let channel: any Channel
@@ -328,6 +384,13 @@ struct SSHTunnelConnection: TunnelConnection {
     let path: ConnectionPath
     /// Streams the peer opened. Only hosts accept streams.
     let incoming: AsyncInbox<ChannelByteStream>
+    /// Tracks inbound TCP bytes on `channel`.
+    let activity: TunnelActivity
+
+    /// When inbound bytes were last observed on `channel`.
+    var lastInboundActivity: ContinuousClock.Instant {
+        activity.lastInbound
+    }
 
     func openStream() async throws -> any ByteStream {
         try await SSHPipeline.openStream(on: channel)
@@ -357,10 +420,12 @@ struct SSHIncomingTunnel: IncomingTunnel {
     let incoming: AsyncInbox<ChannelByteStream>
     /// How the tunnel reached this host.
     let path: ConnectionPath
+    /// Tracks inbound TCP bytes on `channel`.
+    let activity: TunnelActivity
 
     func accept() async throws -> any TunnelConnection {
         let endpointID = try await authenticated.get()
-        return SSHTunnelConnection(channel: channel, remoteEndpointID: endpointID, path: path, incoming: incoming)
+        return SSHTunnelConnection(channel: channel, remoteEndpointID: endpointID, path: path, incoming: incoming, activity: activity)
     }
 
     func refuse() async {

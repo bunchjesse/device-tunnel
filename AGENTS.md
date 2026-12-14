@@ -13,11 +13,11 @@ Notes for agents working in this repo: an end-to-end encrypted tunnel between th
 | `CircleOfTrust.swift` | The registry's devices minus the ones switched off, and the synchronized switches |
 | `AccessGate.swift` | The pre-SSH gate (`AccessGate`, its server and client handlers) and `AccessGateLimiter` |
 | `ControlProtocol.swift` | `ClientHello`, `HostReply`, and the length-prefixed `FrameCodec` |
-| `ByteStream.swift` | The `ByteStream` abstraction, `StreamSplice`, `withTimeout`, `RemoteAccessError` |
+| `ByteStream.swift` | The `ByteStream` abstraction, `StreamSplice`, `withTimeout`, `withIdleTimeout`, `IdleTimeoutError`, `RemoteAccessError` |
 | `LoopbackTCP.swift` | `TunnelSocket` (keepalive TCP options), `TCPStream` (`NWConnection`), `LoopbackListener` (`NWListener` on 127.0.0.1) |
 | `TunnelTransport.swift` | `TunnelTransport` / `TunnelConnection` protocols, `ConnectionPath` (direct or relay) |
 | `ChannelByteStream.swift` | `ByteStream` over a SwiftNIO channel, and SSH channel-data framing |
-| `SSHTunnel.swift` | `SSHKeys`, `SSHPipeline` (client and server setup, stream opening), `SSHTunnelConnection`, `AsyncInbox` |
+| `SSHTunnel.swift` | `SSHKeys`, `TunnelActivity`, `InboundActivityHandler`, `SSHPipeline` (client and server setup, stream opening), `SSHTunnelConnection`, `AsyncInbox` |
 | `HostPort.swift` | `host:port` parsing/formatting for published addresses, `Data` hex helpers |
 | `LocalAddresses.swift` | A host's routable interface addresses and network-change monitor |
 | `HostNames.swift` | `HostNames`: the forward-confirmed reverse DNS names a host publishes after its addresses |
@@ -50,7 +50,7 @@ swift test
 - **Only depend on code that builds from source.** Some SDKs build every Swift package for `arm64e`, and prebuilt binaries or Go/Rust libraries without `arm64e` slices can't link. Swift and C packages are fine.
 - **Trust keys, never addresses — or the relay.** Addresses in a record, Bonjour advertisements, and the relay are only ways to reach a peer; the access gate checks the host's gate key, and the SSH handshake checks both keys against the registry (`ClientAuthenticator`, `ServerAuthenticator`), so a stale or forged route fails to connect or fails a key check.
 - **Direct before relay.** A relay route starts `relayHeadStart` after the direct ones, and a relayed tunnel keeps probing direct routes until one replaces it. Never let a relay win when a direct route answers.
-- **Bound waits on SwiftNIO futures, and clean up what an abandoned wait produces late.** Futures ignore Swift cancellation, so bound waits with `withTimeout` or `firstSuccess` and pass their `discard` closure something that closes the late connection or stream.
+- **Bound waits on SwiftNIO futures, and clean up what an abandoned wait produces late.** Futures ignore Swift cancellation, so bound waits with `withTimeout`, `withIdleTimeout`, or `firstSuccess` and pass their `discard` closure something that closes the late connection or stream.
 - **NIOSSH quirks are handled where they bite.** `ChannelByteStream.finish()`, `ByteStreamHandler`, `AuthenticationWatcher`, and `PathWatcher` each document the NIOSSH behavior they work around; read them before changing the handler pipeline.
 - **Every wire change is a compatibility break** for every app's shipped builds. Bump `DeviceRecord.currentProtocolVersion` and, when older peers can't be served, `RemoteHostService.minimumProtocolVersion`.
 

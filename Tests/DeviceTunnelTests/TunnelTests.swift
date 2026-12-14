@@ -337,6 +337,88 @@ struct TunnelTests {
         await fixture.tearDown(link: link, host: host)
     }
 
+    /// Opening a concurrent stream while a throttled bulk transfer takes longer
+    /// than `streamOpenIdleTimeout` succeeds without closing the tunnel because
+    /// inbound traffic keeps advancing the tunnel's activity timestamp.
+    @Test func concurrentStreamSucceedsBehindSlowBulkTransfer() async throws {
+        let fixture = try await TunnelFixture.make()
+        try fixture.registerClient()
+        let host = fixture.startHost()
+        let hostPort = try #require(fixture.hostNode.listeningPort)
+
+        // Throttle host -> client traffic to ~120 KB/s (12 KB every 100ms) so a
+        // 240 KB bulk echo takes ~2s — well past the 350ms idle timeout.
+        let proxy = try LoopbackListener(onConnection: { clientSide in
+            Task {
+                do {
+                    let hostSide = try await TCPStream.connectToLoopback(port: hostPort)
+                    await withTaskGroup(of: Void.self) { group in
+                        // Client -> host unthrottled.
+                        group.addTask {
+                            while let chunk = try? await clientSide.read(upTo: 32 * 1024), !chunk.isEmpty {
+                                if (try? await hostSide.write(chunk)) == nil { break }
+                            }
+                            try? await hostSide.finish()
+                        }
+                        // Host -> client throttled.
+                        group.addTask {
+                            while let chunk = try? await hostSide.read(upTo: 12 * 1024), !chunk.isEmpty {
+                                try? await Task.sleep(for: .milliseconds(100))
+                                if (try? await clientSide.write(chunk)) == nil { break }
+                            }
+                            try? await clientSide.finish()
+                        }
+                    }
+                    await clientSide.close()
+                    await hostSide.close()
+                } catch {
+                    await clientSide.abort()
+                }
+            }
+        }, onFailure: { _ in })
+        let proxyPort = try await proxy.start()
+        defer { proxy.stop() }
+
+        let throttledRecord = DeviceRecord(
+            endpointID: fixture.hostRecord.endpointID,
+            gateKey: fixture.hostRecord.gateKey,
+            name: fixture.hostRecord.name,
+            platform: fixture.hostRecord.platform,
+            canHost: true,
+            directAddresses: ["127.0.0.1:\(proxyPort)"]
+        )
+
+        let recorder = StateRecorder()
+        let link = RemoteHostLink(
+            transport: fixture.clientNode,
+            host: throttledRecord,
+            circle: fixture.clientCircle,
+            streamOpenIdleTimeout: .milliseconds(350),
+            streamOpenMaxDuration: .seconds(15)
+        ) { state in
+            await recorder.record(state)
+        }
+        await link.start()
+        let port = try #require(await recorder.first { $0.connectedPort != nil }.connectedPort)
+
+        let bulkPayload = Data((0..<(240 * 1024)).map { UInt8($0 & 0xFF) })
+        async let bulkResult = echo(bulkPayload, throughPort: port)
+        // Wait briefly so the bulk download fills the throttled pipe, then open
+        // a second stream whose CHANNEL_OPEN_CONFIRMATION queues behind it.
+        try await Task.sleep(for: .milliseconds(150))
+        async let secondResult = echo("second-stream", throughPort: port)
+
+        let (bulkEchoed, secondEchoed) = try await (bulkResult, secondResult)
+        #expect(bulkEchoed == bulkPayload)
+        #expect(secondEchoed == "second-stream")
+
+        // The live tunnel stayed up throughout; it never dropped to unreachable.
+        let states = await recorder.states
+        #expect(!states.contains { $0.isUnreachable })
+
+        await fixture.tearDown(link: link, host: host)
+    }
+
     /// Many simultaneous connections, as URLSession opens for parallel
     /// requests and SSE streams, each get their own stream through one tunnel.
     @Test func concurrentConnectionsShareOneTunnel() async throws {

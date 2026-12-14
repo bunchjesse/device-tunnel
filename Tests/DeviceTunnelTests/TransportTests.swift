@@ -251,6 +251,74 @@ struct TimeoutTests {
         try await Task.sleep(for: .milliseconds(400))
         #expect(discarded.value == 1)
     }
+
+    /// Activity arriving before the idle window expires keeps the wait alive
+    /// until the operation finishes, even past a single idle interval.
+    @Test func idleTimeoutExtendsWhileActivityContinues() async throws {
+        let activity = TunnelActivity()
+        let ticker = Task {
+            for _ in 0..<8 {
+                try? await Task.sleep(for: .milliseconds(50))
+                activity.recordInbound()
+            }
+        }
+        defer { ticker.cancel() }
+
+        let result = try await withIdleTimeout(
+            idle: .milliseconds(150),
+            maximum: .seconds(2),
+            lastActivity: { activity.lastInbound }
+        ) {
+            try await Task.sleep(for: .milliseconds(300))
+            return "ok"
+        }
+        #expect(result == "ok")
+    }
+
+    /// Silence past `idle` fails with `.idle` even when `maximum` is much
+    /// longer, so dead connections fail fast.
+    @Test func idleTimeoutFailsFastWhenSilent() async {
+        let started = ContinuousClock.now
+        let silent = TunnelActivity(initial: started - .seconds(10))
+        await #expect(throws: IdleTimeoutError.idle) {
+            try await withIdleTimeout(
+                idle: .milliseconds(100),
+                maximum: .seconds(5),
+                lastActivity: { silent.lastInbound }
+            ) {
+                await uncancellableSleep(seconds: 3)
+            }
+        }
+        #expect(ContinuousClock.now - started < .seconds(1))
+    }
+
+    /// Continuous activity still hits `maximum`, failing with
+    /// `.exceededMaxDuration` and discarding any late result.
+    @Test func idleTimeoutHonorsMaximumCapWhileActive() async throws {
+        let activity = TunnelActivity()
+        let discarded = LockedCounter()
+        let ticker = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(30))
+                activity.recordInbound()
+            }
+        }
+        defer { ticker.cancel() }
+
+        await #expect(throws: IdleTimeoutError.exceededMaxDuration) {
+            try await withIdleTimeout(
+                idle: .milliseconds(150),
+                maximum: .milliseconds(250),
+                lastActivity: { activity.lastInbound },
+                discardingLateResult: { _ in discarded.increment() }
+            ) {
+                await uncancellableSleep(seconds: 0.45)
+                return 1
+            }
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(discarded.value == 1)
+    }
 }
 
 struct AsyncInboxTests {

@@ -244,6 +244,11 @@ final class FakeConnection: TunnelConnection {
     let remoteEndpointID = "fake"
     /// The path the connection claims to take.
     let path: ConnectionPath
+    /// Tracks inbound activity for tests.
+    let activity = TunnelActivity()
+
+    /// When inbound bytes were last recorded on this fake connection.
+    var lastInboundActivity: ContinuousClock.Instant { activity.lastInbound }
 
     /// A connection taking `path`.
     init(path: ConnectionPath = .direct) {
@@ -306,6 +311,8 @@ final class ReplyingConnection: TunnelConnection {
 
     /// Whether the link closed this connection.
     var isClosed: Bool { lifetime.isClosed }
+    /// When inbound bytes were last recorded on this replying connection.
+    var lastInboundActivity: ContinuousClock.Instant { lifetime.lastInboundActivity }
 
     func openStream() async throws -> any ByteStream {
         let (linkEnd, hostEnd) = MemoryByteStream.pipe()

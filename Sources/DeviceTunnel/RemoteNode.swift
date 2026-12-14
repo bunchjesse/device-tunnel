@@ -519,8 +519,9 @@ public final class RemoteNode: Sendable {
             throw RemoteAccessError.localSocketFailed("too many pending connections")
         }
         let streams = AsyncInbox<ChannelByteStream>()
-        let authenticated = try SSHPipeline.addServer(to: channel, hostKey: setup.sshKey, username: setup.username, admits: setup.admits, streams: streams)
-        guard setup.incoming.push(SSHIncomingTunnel(channel: channel, authenticated: authenticated, incoming: streams, path: path)) else {
+        let activity = TunnelActivity()
+        let authenticated = try SSHPipeline.addServer(to: channel, hostKey: setup.sshKey, username: setup.username, admits: setup.admits, streams: streams, activity: activity)
+        guard setup.incoming.push(SSHIncomingTunnel(channel: channel, authenticated: authenticated, incoming: streams, path: path, activity: activity)) else {
             throw RemoteAccessError.localSocketFailed("endpoint closed")
         }
     }
@@ -709,6 +710,7 @@ public final class RemoteNode: Sendable {
         let sshKey = sshKey
         let username = configuration.protocolName
         let diagnosis = DialDiagnosis()
+        let activity = TunnelActivity()
         do {
             let dialed = try await NIOTSConnectionBootstrap(group: NIOTSEventLoopGroup.singleton)
                 .connectTimeout(Self.connectTimeout)
@@ -718,7 +720,8 @@ public final class RemoteNode: Sendable {
                         try channel.pipeline.syncOperations.addHandler(PathWatcher(diagnosis: diagnosis))
                         return Dialed(
                             channel: channel,
-                            authenticated: try Self.answerGate(on: channel, host: host, key: sshKey, username: username)
+                            authenticated: try Self.answerGate(on: channel, host: host, key: sshKey, username: username, activity: activity),
+                            activity: activity
                         )
                     }
                 }
@@ -736,6 +739,7 @@ public final class RemoteNode: Sendable {
         let username = configuration.protocolName
         let namespace = configuration.relayNamespace
         let diagnosis = DialDiagnosis()
+        let activity = TunnelActivity()
         do {
             let (channel, joined) = try await NIOTSConnectionBootstrap(group: NIOTSEventLoopGroup.singleton)
                 .connectTimeout(Self.connectTimeout)
@@ -744,7 +748,7 @@ public final class RemoteNode: Sendable {
                     channel.eventLoop.makeCompletedFuture {
                         try channel.pipeline.syncOperations.addHandler(PathWatcher(diagnosis: diagnosis))
                         let joined = try RelayClient.connect(on: channel, namespace: namespace, endpointID: host.endpointID) { channel in
-                            try Self.answerGate(on: channel, host: host, key: sshKey, username: username)
+                            try Self.answerGate(on: channel, host: host, key: sshKey, username: username, activity: activity)
                         }
                         return (channel as any Channel, joined)
                     }
@@ -754,7 +758,7 @@ public final class RemoteNode: Sendable {
             } onCancel: {
                 channel.close(promise: nil)
             }
-            return try await Dialed(channel: channel, authenticated: authenticated).connection(hostEndpointID: host.endpointID, path: .relay)
+            return try await Dialed(channel: channel, authenticated: authenticated, activity: activity).connection(hostEndpointID: host.endpointID, path: .relay)
         } catch {
             throw diagnosis.error ?? Self.relayFailure(error)
         }
@@ -764,10 +768,16 @@ public final class RemoteNode: Sendable {
     /// SSH once the host has proven it knows `host`'s gate key. The future
     /// succeeds once both sides are authenticated. Must be called on the
     /// channel's event loop.
-    private static func answerGate(on channel: any Channel, host: GatedHost, key: NIOSSHPrivateKey, username: String) throws -> EventLoopFuture<Void> {
+    private static func answerGate(
+        on channel: any Channel,
+        host: GatedHost,
+        key: NIOSSHPrivateKey,
+        username: String,
+        activity: TunnelActivity
+    ) throws -> EventLoopFuture<Void> {
         let passed = channel.eventLoop.makePromise(of: Void.self)
         let gate = AccessGateClientHandler(gateKey: host.gateKey, promise: passed) { channel in
-            try SSHPipeline.addClient(to: channel, key: key, hostEndpointID: host.endpointID, username: username)
+            try SSHPipeline.addClient(to: channel, key: key, hostEndpointID: host.endpointID, username: username, activity: activity)
         }
         try channel.pipeline.syncOperations.addHandler(gate)
         return passed.futureResult
@@ -852,6 +862,7 @@ private struct GatedHost: Sendable {
 private struct Dialed: Sendable {
     let channel: any Channel
     let authenticated: EventLoopFuture<Void>
+    let activity: TunnelActivity
 
     /// Waits for authentication, closing the connection if it fails or
     /// takes too long.
@@ -868,7 +879,7 @@ private struct Dialed: Sendable {
             try? await channel.close().get()
             throw error
         }
-        return SSHTunnelConnection(channel: channel, remoteEndpointID: hostEndpointID, path: path, incoming: AsyncInbox())
+        return SSHTunnelConnection(channel: channel, remoteEndpointID: hostEndpointID, path: path, incoming: AsyncInbox(), activity: activity)
     }
 }
 

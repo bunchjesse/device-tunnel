@@ -8,6 +8,9 @@ protocol TunnelConnection: Sendable {
     /// How the connection reaches the peer.
     var path: ConnectionPath { get }
 
+    /// When inbound bytes last arrived from the peer on this connection.
+    var lastInboundActivity: ContinuousClock.Instant { get }
+
     /// Opens a new bidirectional stream to the peer.
     func openStream() async throws -> any ByteStream
 
